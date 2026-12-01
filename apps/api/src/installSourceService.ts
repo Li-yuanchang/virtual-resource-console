@@ -17,6 +17,7 @@ import type { IpPoolConfig, ProviderType, VmProvisionInstallSourceRef, VmProvisi
 import {
   buildLegacyCentosKickstartPost,
   buildRocky9KickstartPost,
+  releaseSourceIsoMount,
   resolveXenInstallMediaMode,
   type XenInstallMediaMode,
 } from "./xenserverUnattendedIso.js";
@@ -242,15 +243,20 @@ export async function publishXenInstallSources(input: {
 
 export async function cleanupXenInstallSources(taskId: string): Promise<void> {
   const lease = xenHostInstallLeases.get(taskId);
-  const sourceIds = Array.from(installSourceRecords.values())
-    .filter((source) => source.taskId === taskId)
-    .map((source) => source.id);
+  const sources = Array.from(installSourceRecords.values()).filter((source) => source.taskId === taskId);
+  const sourceIds = sources.map((source) => source.id);
   for (const sourceId of sourceIds) {
     installSourceRecords.delete(sourceId);
   }
   if (!lease) return;
   xenHostInstallLeases.delete(taskId);
   await cleanupXenHostInstallSource(lease.connection, taskId, lease.port, Array.from(new Set([...lease.sourceIds, ...sourceIds])), lease.vmCidr).catch(() => undefined);
+  // 源 ISO 的 loop 挂载是整个安装过程的 repo 来源（$sourceId/repo 是指向它的软链接），
+  // 必须在安装结束后才释放，不能在 create-vm 阶段提前卸载，否则安装器拉包会 404。
+  const mountDirs = new Set(sources.map((source) => source.sourceInfo?.mountDir).filter(Boolean) as string[]);
+  for (const mountDir of mountDirs) {
+    await releaseSourceIsoMount(lease.connection, { mountDir });
+  }
 }
 
 export function shouldUseXenKickstart(request: VmProvisionRequest): boolean {
@@ -985,28 +991,28 @@ export async function prepareXenVmForInstalledBoot(connection: XenConnectionInpu
       // 装完必须把引导顺序切回"硬盘优先"：安装期用的是 cd（光驱优先），维持 cd 会在重启后
       // 再次进入安装器并重新分区，形成装不完的死循环。dc 才是已装系统的正确顺序。
       'xe vm-param-set uuid="$vm_uuid" HVM-boot-params:order=dc >/dev/null 2>&1 || true',
+      // 关键：弹出【所有】CD 光驱里的介质。双光驱方案下（CIDATA 启动盘 + 原版安装 ISO）
+      // 必须全部 eject，否则残留任一张安装/启动盘，重启都会再次引导进安装器。
+      // 历史 bug：旧实现只处理第一个 CD（awk '{print $1}'），导致第二张盘残留 → 无限重装。
+      'for cd_vbd in $(xe vbd-list vm-uuid="$vm_uuid" type=CD params=uuid --minimal 2>/dev/null | tr "," " "); do',
+      '  [ -n "$cd_vbd" ] || continue',
+      '  xe vbd-eject uuid="$cd_vbd" >/dev/null 2>&1 || { xe vbd-unplug uuid="$cd_vbd" force=true >/dev/null 2>&1 || true; xe vbd-eject uuid="$cd_vbd" >/dev/null 2>&1 || true; }',
+      'done',
+      // 若平台提供 Tools 光盘，再单独挂到第一个光驱；没有则保持全空（仅硬盘引导）。
       'tools_iso=""',
       'for candidate in $(xe cd-list --minimal 2>/dev/null | tr "," " "); do',
       '  label="$(xe vdi-param-get uuid="$candidate" param-name=name-label 2>/dev/null | tr -d "\\r\\n")"',
       '  if [ "$label" = "xs-tools.iso" ] || [ "$label" = "guest-tools.iso" ]; then tools_iso="$candidate"; break; fi',
       'done',
-      'cd_vbd="$(xe vbd-list vm-uuid="$vm_uuid" type=CD --minimal 2>/dev/null | tr "," " " | awk \'{print $1}\')"',
       'if [ -n "$tools_iso" ]; then',
+      '  cd_vbd="$(xe vbd-list vm-uuid="$vm_uuid" type=CD --minimal 2>/dev/null | tr "," " " | awk \'{print $1}\')"',
       '  if [ -n "$cd_vbd" ]; then',
-      '    current_vdi="$(xe vbd-param-get uuid="$cd_vbd" param-name=vdi-uuid 2>/dev/null | tr -d "\\r\\n")"',
-      '    if [ "$current_vdi" != "$tools_iso" ]; then',
-      '      xe vbd-eject uuid="$cd_vbd" >/dev/null 2>&1 || { xe vbd-unplug uuid="$cd_vbd" force=true >/dev/null 2>&1 || true; xe vbd-eject uuid="$cd_vbd" >/dev/null 2>&1 || true; }',
-      '      xe vbd-insert uuid="$cd_vbd" vdi-uuid="$tools_iso" >/dev/null',
-      '    fi',
+      '    xe vbd-insert uuid="$cd_vbd" vdi-uuid="$tools_iso" >/dev/null 2>&1 || true',
       '  else',
-      '    cd_vbd="$(xe vbd-create vm-uuid="$vm_uuid" vdi-uuid="$tools_iso" device=3 bootable=false mode=RO type=CD)"',
+      '    cd_vbd="$(xe vbd-create vm-uuid="$vm_uuid" vdi-uuid="$tools_iso" device=3 bootable=false mode=RO type=CD 2>/dev/null)" || true',
       '  fi',
-      '  attached="$(xe vbd-param-get uuid="$cd_vbd" param-name=currently-attached 2>/dev/null | tr -d "\\r\\n")"',
-      '  [ "$attached" = "true" ] || xe vbd-plug uuid="$cd_vbd" >/dev/null 2>&1 || true',
+      '  [ -n "$cd_vbd" ] && { attached="$(xe vbd-param-get uuid="$cd_vbd" param-name=currently-attached 2>/dev/null | tr -d "\\r\\n")"; [ "$attached" = "true" ] || xe vbd-plug uuid="$cd_vbd" >/dev/null 2>&1 || true; }',
       '  xe vm-param-set uuid="$vm_uuid" other-config:vrc-tools-media-ready=true >/dev/null 2>&1 || true',
-      'elif [ -n "$cd_vbd" ]; then',
-      '  # 没有 Tools 光盘时必须弹出安装 ISO：否则光驱里仍挂着安装盘，重启会被再次引导进安装器。',
-      '  xe vbd-eject uuid="$cd_vbd" >/dev/null 2>&1 || { xe vbd-unplug uuid="$cd_vbd" force=true >/dev/null 2>&1 || true; xe vbd-eject uuid="$cd_vbd" >/dev/null 2>&1 || true; }',
       'fi',
       'xe vm-param-set uuid="$vm_uuid" other-config:vrc-install-complete=true >/dev/null 2>&1 || true',
     ].join("\n"),

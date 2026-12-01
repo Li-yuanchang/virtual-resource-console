@@ -100,8 +100,11 @@ interface ProvisionConsoleTargetItem {
 const IP_CANDIDATE_PREVIEW_LIMIT = 48;
 const VRC_TOAST_DURATION_MS = 3000;
 const SUPPORTED_WINDOWS_ISO_PATTERN = /windows_server_2008_r2|windows_server_2012_r2/i;
-// Ubuntu autoinstall 仅适配带 casper 引导结构的 Desktop 原版镜像（当前已验证 24.04 Desktop）。
-const SUPPORTED_UBUNTU_DESKTOP_ISO_PATTERN = /ubuntu[^/]*[-_.\s]desktop/i;
+// Ubuntu autoinstall 适配带 casper 引导结构的原版镜像：
+//   - Desktop（*-desktop-*.iso）：ubuntu-desktop-bootstrap 安装器
+//   - Server（*-live-server-*.iso）：subiquity TUI 安装器（虚拟机环境更稳定，推荐）
+// 两者都用 cloud-init autoinstall，共用同一套 CIDATA 双光驱方案。
+const SUPPORTED_UBUNTU_AUTOINSTALL_ISO_PATTERN = /ubuntu[^/]*[-_.\s](desktop|live-server|server)/i;
 const SUPPORTED_REDHAT_LINUX_ISO_PATTERN = /rocky|centos|rhel|red hat|redhat|alma|oracle/i;
 
 function defaultRuntimePolicy(): RuntimePolicy {
@@ -972,9 +975,10 @@ function isSupportedWindowsIso(image: IsoImage | null | undefined): boolean {
   return SUPPORTED_WINDOWS_ISO_PATTERN.test(`${image.name} ${image.id}`);
 }
 
+// 名称沿用历史，实际同时支持 Desktop 与 Server 版（均走 autoinstall）。
 function isSupportedUbuntuDesktopIso(image: IsoImage | null | undefined): boolean {
   if (!image) return false;
-  return SUPPORTED_UBUNTU_DESKTOP_ISO_PATTERN.test(`${image.name} ${image.id}`);
+  return SUPPORTED_UBUNTU_AUTOINSTALL_ISO_PATTERN.test(`${image.name} ${image.id}`);
 }
 
 function isSupportedRedHatLinuxIso(image: IsoImage | null | undefined): boolean {

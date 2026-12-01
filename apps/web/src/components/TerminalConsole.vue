@@ -253,6 +253,11 @@ defineExpose({ write, clear, fit: fitTerminal, focus });
   min-height: 120px;
   width: 100%;
   height: 100%;
+  /* 留白放在最外层并使用 border-box：内部 .terminal-console__screen 的尺寸即 xterm 真实可用尺寸。
+     若把 padding 放在 screen 上，fitAddon 会按含 padding 的尺寸计算行列，
+     导致最后一行被裁切、并出现不必要的滚动条。 */
+  padding: 15px;
+  box-sizing: border-box;
   overflow: hidden;
   background: var(--vrc-terminal-bg, #050505);
   color: var(--vrc-terminal-text, #d6dde7);
@@ -266,8 +271,8 @@ defineExpose({ write, clear, fit: fitTerminal, focus });
 .terminal-console__screen {
   width: 100%;
   height: 100%;
-  min-height: inherit;
-  padding: 15px;
+  min-height: 0;
+  padding: 0;
   box-sizing: border-box;
 }
 
@@ -285,7 +290,27 @@ defineExpose({ write, clear, fit: fitTerminal, focus });
 
 .terminal-console__screen :deep(.xterm-viewport) {
   background: transparent !important;
-  scrollbar-color: color-mix(in srgb, var(--vrc-terminal-text, #d6dde7) 28%, transparent) transparent;
+  /* 终端内容由 xterm 自身行缓冲滚动；禁用 viewport 原生滚动条，避免出现多余滚动条。 */
+  overflow: hidden !important;
+  scrollbar-width: none;
+}
+.terminal-console__screen :deep(.xterm-viewport)::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+
+/* xterm 6 自绘的滚动条（.xterm-scrollable-element > .scrollbar.vertical），
+   鼠标悬浮时通过 .visible 类淡入显示，并非浏览器原生滚动条，
+   因此上面的 ::-webkit-scrollbar 规则对它无效。
+   这里把滑块/轨道设为完全透明，使其在视觉上不再出现；同时显式覆盖 .visible
+   状态（否则悬浮时会因 .visible{opacity:1} 重新显示）。
+   不设置 pointer-events:none，保留滚轮与拖拽事件能力，滚动功能不受影响。 */
+.terminal-console__screen :deep(.xterm-scrollable-element > .scrollbar),
+.terminal-console__screen :deep(.xterm-scrollable-element > .scrollbar.visible),
+.terminal-console__screen :deep(.xterm-scrollable-element > .scrollbar > .slider) {
+  background: transparent !important;
+  box-shadow: none !important;
+  opacity: 0 !important;
 }
 
 .terminal-console__screen :deep(.xterm-screen) {

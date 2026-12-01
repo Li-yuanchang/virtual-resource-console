@@ -65,7 +65,7 @@ class XenServerProvisioningPlanPolicy implements ProvisioningPlanPolicy {
       const isoIdentity = `${request.isoName || ""} ${request.isoId || ""}`.toLowerCase();
       if (request.sourceType !== "iso") errors.push("Ubuntu 无人值守必须使用 XenServer ISO 安装策略");
       if (!isoIdentity.includes("ubuntu")) {
-        errors.push("Ubuntu 无人值守必须选择 Ubuntu Desktop 原版 ISO（镜像名需包含 ubuntu，当前仅验证 Ubuntu 24.04 Desktop）");
+        errors.push("Ubuntu 无人值守必须选择 Ubuntu 原版 ISO（镜像名需包含 ubuntu，支持 Desktop / Server 版）");
       }
     }
     return errors;

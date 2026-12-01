@@ -4,6 +4,7 @@ import {
   chmodSync,
   closeSync,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   openSync,
@@ -26,13 +27,20 @@ import {
   isRocky9Image,
 } from "./centosKickstart.js";
 import { getVrcDataFile } from "./appPaths.js";
+import { getUnattendedPreferences, resolveUnattendedCacheDir, resolveUnattendedWorkDir } from "./unattendedPreferences.js";
 import { getGeneratedIso, markGeneratedIsoStatus, markGeneratedIsoUploaded, registerGeneratedIso } from "./generatedIsoStore.js";
 import type { GeneratedIsoRecord } from "./generatedIsoStore.js";
 import type { IpPoolConfig, VmProvisionInstallSourceRef, VmProvisionPlanItem, XenConnectionInput } from "./types.js";
 
 const execFileAsync = promisify(execFile);
-const cacheDir = getVrcDataFile("iso-cache");
-const generatedDir = getVrcDataFile("generated-isos");
+// 目录不再写死：支持用户在「设置 → 无人值守」中自定义（默认仍为数据目录下的固定子目录）。
+// 用函数形式在每次使用时解析，确保设置变更后立即生效，且不依赖模块加载时机。
+function cacheDir(): string {
+  return resolveUnattendedCacheDir();
+}
+function generatedDir(): string {
+  return resolveUnattendedWorkDir();
+}
 const centosBootIsoLabel = "VRCCENTOS7";
 const centosKickstartIsoLabel = "VRCKS";
 const windowsUnattendedIsoLabel = "VRCWIN";
@@ -88,8 +96,8 @@ export function resolveXenInstallMediaMode(): XenInstallMediaMode {
 }
 
 export async function prepareXenCentosUnattendedIso(input: XenUnattendedIsoInput): Promise<XenUnattendedIsoResult> {
-  ensureDir(cacheDir);
-  ensureDir(generatedDir);
+  ensureDir(cacheDir());
+  ensureDir(generatedDir());
   input.onProgress?.("检查本地 ISO 生成工具");
   await assertIsoGeneratorAvailable();
   const mediaMode = resolveXenInstallMediaMode();
@@ -111,7 +119,7 @@ export async function prepareXenCentosUnattendedIso(input: XenUnattendedIsoInput
     isoPath: remotePath,
   });
   try {
-    const localOutputIso = join(generatedDir, isoName);
+    const localOutputIso = join(generatedDir(), isoName);
     if (mediaMode === "offline-iso") {
       input.onProgress?.("缓存源 ISO 并生成离线无人值守 ISO");
       const localSourceIso = await ensureLocalSourceIso(input.connection, source);
@@ -147,7 +155,7 @@ export async function prepareXenCentosUnattendedIso(input: XenUnattendedIsoInput
 }
 
 export async function prepareXenCentosKickstartIso(input: XenUnattendedIsoInput): Promise<XenUnattendedIsoResult> {
-  ensureDir(generatedDir);
+  ensureDir(generatedDir());
   input.onProgress?.("生成小型 Kickstart 启动 ISO");
   await assertIsoGeneratorAvailable();
   const source = await readSourceIsoInfo(input.connection, input.sourceIsoId, true);
@@ -167,7 +175,7 @@ export async function prepareXenCentosKickstartIso(input: XenUnattendedIsoInput)
     isoPath: remotePath,
   });
   try {
-    const localOutputIso = join(generatedDir, isoName);
+    const localOutputIso = join(generatedDir(), isoName);
     const bootFiles = await ensureLocalBootLoaderFiles(input.connection, source);
     await generateCentosKickstartBootIso(bootFiles, source.volumeLabel, localOutputIso, input);
     input.onProgress?.("上传小型 Kickstart 启动 ISO 到 XenServer ISO SR");
@@ -205,7 +213,7 @@ export async function prepareXenCentosKickstartIso(input: XenUnattendedIsoInput)
  * WinRM becomes ready. This keeps the upload small and prevents source media duplication.
  */
 export async function prepareXenWindowsUnattendIso(input: XenUnattendedIsoInput): Promise<XenUnattendedIsoResult> {
-  ensureDir(generatedDir);
+  ensureDir(generatedDir());
   input.onProgress?.("准备 Windows 无人值守启动 ISO");
   await assertIsoGeneratorAvailable();
   const source = await readSourceIsoInfo(input.connection, input.sourceIsoId, false);
@@ -224,10 +232,10 @@ export async function prepareXenWindowsUnattendIso(input: XenUnattendedIsoInput)
     isoName,
     isoPath: remotePath,
   });
-  const localOutputIso = join(generatedDir, isoName);
-  const workDir = join(generatedDir, `${safeFileName(input.vm.name)}-windows-config-work`);
+  const localOutputIso = join(generatedDir(), isoName);
+  const workDir = join(generatedDir(), `${safeFileName(input.vm.name)}-windows-config-work`);
   try {
-    rmSync(workDir, { recursive: true, force: true });
+    removeDirTree(workDir);
     rmSync(localOutputIso, { force: true });
     ensureDir(workDir);
     input.onProgress?.("生成小型 Windows 配置 ISO");
@@ -256,8 +264,13 @@ export async function prepareXenWindowsUnattendIso(input: XenUnattendedIsoInput)
     markGeneratedIsoStatus(registry.id, "failed", error instanceof Error ? error.message : "Windows 无人值守启动 ISO 生成失败");
     throw error;
   } finally {
-    rmSync(localOutputIso, { force: true });
-    rmSync(workDir, { recursive: true, force: true });
+    // 清理失败不覆盖任务结果（详见 Ubuntu 分支同名注释）。
+    try {
+      rmSync(localOutputIso, { force: true });
+      removeDirTree(workDir);
+    } catch (cleanupError) {
+      console.warn(`[xen-windows] 清理临时文件失败（不影响任务结果）: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
+    }
   }
 }
 
@@ -273,6 +286,22 @@ export async function prepareXenWindowsUnattendIso(input: XenUnattendedIsoInput)
 // Ubuntu 24.04 Desktop 验证通过：磁盘引导必须携带 nopv/xen_emul_unplug=never
 // 等内核参数，late-commands 必须把同一组参数固化到 /etc/default/grub，否则
 // 安装完成后磁盘无法启动。
+//
+// ┌─────────────────────────────────────────────────────────────────────────┐
+// │ 不可回退的设计决策（改前务必读完）                                       │
+// ├─────────────────────────────────────────────────────────────────────────┤
+// │ 1) user-data 的 ssh.install-server 必须为 true，禁止改回 false。          │
+// │    历史教训：旧版写 false（不装 sshd），导致「堡垒机白名单无对象可限制、  │
+// │    平台无法做 SSH 登录验收、用户无法远程运维」，机器等同于不可用。       │
+// │    详见 buildUbuntuAutoinstallUserData 中 install-server 处的详细注释。  │
+// │ 2) identity.username 不能是 root。subiquity 明确拒绝用户名 root，会导致  │
+// │    用户创建失败；需用普通用户（缺省 ubuntu）+ late-commands 授予 sudo。  │
+// │    统一由 ubuntuLoginUsername() 做映射，验收登录账号必须与其一致。       │
+// │ 3) 密码必须是 SHA-512 crypt（$6$）。Ubuntu 24.04 的 libpam 拒绝 MD5($1$)，│
+// │    否则密码写入后无法登录。由 sha512Crypt() 生成。                       │
+// │ 4) 新建 VM 首启引导顺序必须是 cd（光驱优先）。空盘用 dc 会直接判定引导    │
+// │    失败并关机（实测 9 秒 crash，安装器从未运行）。见 xenserver.ts 分支。 │
+// └─────────────────────────────────────────────────────────────────────────┘
 // ============================================================================
 
 /**
@@ -280,7 +309,7 @@ export async function prepareXenWindowsUnattendIso(input: XenUnattendedIsoInput)
  * 流程与 Windows 应答盘一致：登记 -> 组装小 ISO -> 上传 -> 扫描登记 -> 打标 -> 本地清理。
  */
 export async function prepareXenUbuntuAutoinstallIso(input: XenUnattendedIsoInput): Promise<XenUnattendedIsoResult> {
-  ensureDir(generatedDir);
+  ensureDir(generatedDir());
   input.onProgress?.("准备 Ubuntu 无人值守启动 ISO");
   await assertIsoGeneratorAvailable();
   const source = await readSourceIsoInfo(input.connection, input.sourceIsoId, true, "ubuntu");
@@ -299,10 +328,10 @@ export async function prepareXenUbuntuAutoinstallIso(input: XenUnattendedIsoInpu
     isoName,
     isoPath: remotePath,
   });
-  const localOutputIso = join(generatedDir, isoName);
-  const workDir = join(generatedDir, `${safeFileName(input.vm.name)}-ubuntu-cidata-work`);
+  const localOutputIso = join(generatedDir(), isoName);
+  const workDir = join(generatedDir(), `${safeFileName(input.vm.name)}-ubuntu-cidata-work`);
   try {
-    rmSync(workDir, { recursive: true, force: true });
+    removeDirTree(workDir);
     rmSync(localOutputIso, { force: true });
     ensureDir(workDir);
     input.onProgress?.("缓存 Ubuntu casper 内核与 GRUB 引导文件");
@@ -338,8 +367,14 @@ export async function prepareXenUbuntuAutoinstallIso(input: XenUnattendedIsoInpu
     markGeneratedIsoStatus(registry.id, "failed", error instanceof Error ? error.message : "Ubuntu autoinstall 启动 ISO 生成失败");
     throw error;
   } finally {
-    rmSync(localOutputIso, { force: true });
-    rmSync(workDir, { recursive: true, force: true });
+    // 清理失败绝不能覆盖任务本身的结果：ISO 可能已上传成功，
+    // 只因临时目录残留就把整个任务判为失败会造成误导。
+    try {
+      rmSync(localOutputIso, { force: true });
+      removeDirTree(workDir);
+    } catch (cleanupError) {
+      console.warn(`[xen-ubuntu] 清理临时文件失败（不影响任务结果）: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
+    }
   }
 }
 
@@ -351,6 +386,13 @@ export async function prepareXenUbuntuAutoinstallIso(input: XenUnattendedIsoInpu
  * late-commands 把磁盘引导必需内核参数固化到 /etc/default/grub，并在安装完成时
  * 尝试回调 installedUrl 上报（XenServer dom0 未放行端口时由 `|| true` 吞掉失败）。
  */
+/** Ubuntu autoinstall 不允许 root 作为 identity.username，统一映射为 ubuntu（sudo 授权在 late-commands）。 */
+export function ubuntuLoginUsername(raw: string | undefined): string {
+  const name = raw?.trim() || "";
+  if (!name || name.toLowerCase() === "root") return "ubuntu";
+  return name;
+}
+
 export function buildUbuntuAutoinstallUserData(input: XenUnattendedIsoInput): string {
   const netmask = cidrToNetmask(input.ipPool.cidr);
   if (!netmask) throw new Error("Ubuntu 无人值守安装缺少有效 CIDR 子网掩码。");
@@ -359,8 +401,16 @@ export function buildUbuntuAutoinstallUserData(input: XenUnattendedIsoInput): st
   const dns = input.ipPool.dns.find(Boolean)?.trim() || "";
   if (!dns) throw new Error("Ubuntu 无人值守安装缺少 DNS。");
   const hostname = buildUbuntuHostname(input.vm.name);
-  // 账号取界面「新建用户名」（前端 Ubuntu 账号策略必填，缺省按 ubuntu 兜底）。
-  const username = input.vm.loginUsername?.trim() || "ubuntu";
+  // 账号取界面「新建用户名」；前端 Ubuntu 账号策略强制填写（默认 ubuntu）。
+  // 关键：Ubuntu autoinstall（subiquity）禁止 identity.username=root，
+  // 传 root 会导致用户创建失败、sshd 无法按预期配置。这里强制把 root 映射为 ubuntu，
+  // 需要 root 权限时通过 late-commands 授予 sudo。验证器登录时必须用同一映射（见 ubuntuLoginUsername）。
+  const username = ubuntuLoginUsername(input.vm.loginUsername);
+  // 密码取界面实际输入值；未提供时才回落到历史默认哈希。
+  // Ubuntu 24.04 的 libpam 拒绝 MD5 crypt，必须用 SHA-512 crypt（$6$），
+  // 否则写入的密码无法登录，SSH 验收必然超时。
+  const plainPassword = input.vm.rootPassword?.trim() || "";
+  const passwordHash = plainPassword ? sha512Crypt(plainPassword, "vrcu24") : ubuntuAutoinstallUserPasswordHash;
   const installedUrl = input.installSource?.installedUrl?.trim().replace(/["\\]/g, "") || "";
   const lines: string[] = [
     "#cloud-config",
@@ -372,10 +422,22 @@ export function buildUbuntuAutoinstallUserData(input: XenUnattendedIsoInput): st
     "  identity:",
     `    hostname: ${hostname}`,
     `    username: ${username}`,
-    `    password: "${ubuntuAutoinstallUserPasswordHash}"`,
+    `    password: "${passwordHash}"`,
     '    realname: "VRC Autoinstall User"',
     "  ssh:",
-    "    install-server: false",
+    // ssh 安装策略：
+    //   默认 true（正式方案，必须有 SSH 才能堡垒机管控 + 远程运维 + 登录验收）。
+    //   仅当设置 VRC_UBUNTU_SKIP_SSH=1 时改为 false，用于在桌面版上做「仅验证能否装完
+    //   系统」的连通性试验——桌面版从网络装 openssh-server 可能失败，先用 false 排除
+    //   该因素。⚠️ 生产环境不得设置该环境变量，否则机器将没有 SSH、堡垒机失效。
+    ...(process.env.VRC_UBUNTU_SKIP_SSH === "1"
+      ? ["    install-server: false"]
+      : [
+          "    install-server: true",
+          // 允许密码登录：无人值守创建的账号默认只接受密钥，必须显式开启密码认证，
+          // 否则平台用 rootPassword 做 SSH 验收会一直认证失败。
+          "    allow-pw: true",
+        ]),
     "  network:",
     "    version: 2",
     "    ethernets:",
@@ -397,6 +459,17 @@ export function buildUbuntuAutoinstallUserData(input: XenUnattendedIsoInput): st
   if (installedUrl) {
     lines.push(`    - "curl -fs ${installedUrl} || true"`);
   }
+  // 授予安装账号 sudo 权限，并把该账号加入 sshd 允许登录的组，
+  // 保证 VRC 收尾的 SSH 验收与后续人工运维都能用同一账号登录。
+  lines.push(`    - curtin in-target -- bash -c 'usermod -aG sudo ${username} 2>/dev/null || true; id -u ${username} >/dev/null 2>&1 && echo "${username} ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/90-vrc-${username} && chmod 440 /etc/sudoers.d/90-vrc-${username} || true'`);
+  // 把根逻辑卷扩展到占满整个卷组剩余空间。
+  // 原因：Ubuntu autoinstall 的 `storage.layout.name=lvm` 默认只给根卷约 100G，
+  // 其余磁盘虽已进入 ubuntu-vg，但未分配给 ubuntu-lv —— 用户 df 只看到 100G，
+  // 会误以为"500G 没挂上"。这里在安装阶段直接 lvextend + resize2fs 占满。
+  // 自动探测 VG/LV 名称以兼容不同命名；失败不阻断安装（|| true）。
+  lines.push(`    - curtin in-target -- bash -c 'VG=$(vgs --noheadings -o vg_name 2>/dev/null | awk "NR==1{print \\$1}"); LV=$( [ -n "$VG" ] && lvs --noheadings -o lv_name "$VG" 2>/dev/null | awk "NR==1{print \\$1}" ); if [ -n "$VG" ] && [ -n "$LV" ]; then lvextend -l +100%FREE "/dev/$VG/$LV" >/dev/null 2>&1 || true; resize2fs "/dev/$VG/$LV" >/dev/null 2>&1 || true; fi'`);
+  // 确保 sshd 开机自启并立即启动，避免安装完成后端口未监听。
+  lines.push(`    - curtin in-target -- bash -c 'systemctl enable ssh 2>/dev/null || systemctl enable sshd 2>/dev/null || true; systemctl start ssh 2>/dev/null || systemctl start sshd 2>/dev/null || true'`);
   lines.push(`    - ${ubuntuGrubPersistCommand}`);
   lines.push("  shutdown: poweroff");
   lines.push("");
@@ -459,7 +532,7 @@ interface LocalUbuntuBootFiles {
 
 async function ensureLocalUbuntuBootFiles(connection: XenConnectionInput, source: SourceIsoInfo): Promise<LocalUbuntuBootFiles> {
   const sourceKey = `${safeFileName(source.srUuid)}__${safeFileName(source.location)}__ubuntu`;
-  const localDir = join(cacheDir, sourceKey);
+  const localDir = join(cacheDir(), sourceKey);
   if (existsSync(localDir) && !statSync(localDir).isDirectory()) {
     rmSync(localDir, { force: true });
   }
@@ -469,7 +542,7 @@ async function ensureLocalUbuntuBootFiles(connection: XenConnectionInput, source
     initrd: join(localDir, "casper", "initrd"),
     grubDir: join(localDir, "boot", "grub"),
   };
-  const grubReady = existsSync(files.grubDir) && listLocalFiles(files.grubDir).length > 10;
+  const grubReady = existsSync(files.grubDir) && listLocalFiles(join(files.grubDir, "i386-pc")).length > 10;
   if (existsSync(files.vmlinuz) && existsSync(files.initrd) && grubReady) {
     return files;
   }
@@ -488,7 +561,7 @@ async function downloadRemoteDirectory(connection: XenConnectionInput, remoteDir
   const remoteBase = remoteDir.split("/").filter(Boolean).pop() || "grub";
   const remoteParent = remoteDir.slice(0, Math.max(0, remoteDir.length - remoteBase.length - 1)) || "/";
   const remoteTar = `/tmp/vrc-grub-${process.pid}-${Date.now().toString(36)}.tar`;
-  const localTar = join(cacheDir, `vrc-grub-${process.pid}-${Date.now().toString(36)}.tar`);
+  const localTar = join(cacheDir(), `vrc-grub-${process.pid}-${Date.now().toString(36)}.tar`);
   ensureDir(localParentDir);
   try {
     await runRemoteCommand(
@@ -501,15 +574,65 @@ async function downloadRemoteDirectory(connection: XenConnectionInput, remoteDir
       ].join("\n"),
     );
     await downloadFile(connection, remoteTar, localTar);
+    // 目标目录可能来自更早的只读缓存（权限 555），tar 解压时无法覆盖已存在对象
+    // 会报 "Can't unlink already-existing object"。先删除旧目录再解压，
+    // 解压后统一恢复写权限，避免再次留下只读树。
+    const extractDir = join(localParentDir, remoteBase);
+    try {
+      removeDirTree(extractDir);
+    } catch {
+      // 旧目录删除失败时不阻断，交由 tar 报真实错误
+    }
     await execFileAsync("tar", ["-xf", localTar, "-C", localParentDir]);
+    makeTreeWritable(extractDir);
   } finally {
     rmSync(localTar, { force: true });
     await runRemoteCommand(connection, `rm -f '${escapeShellValue(remoteTar)}'`).catch(() => undefined);
   }
 }
 
+/**
+ * 递归把目录树恢复为可写。
+ *
+ * 源 ISO 以 `mount -o loop,ro` 只读挂载，其 `boot/grub` 目录权限为 555。
+ * 复制到本地后目录仍是 555，删除时因缺少父目录写权限报 EACCES
+ * （`rmdir .../boot/grub/fonts: permission denied`）。
+ * 删除前必须先恢复写权限；Windows 无此 UNIX 权限语义，失败时忽略即可。
+ */
+export function makeTreeWritable(root: string): void {
+  let stat;
+  try {
+    stat = statSync(root);
+  } catch {
+    return;
+  }
+  try {
+    chmodSync(root, stat.mode | 0o700);
+  } catch {
+    // Windows 或权限不足：忽略，后续 rmSync 会给出真实结论。
+  }
+  if (!stat.isDirectory()) return;
+  let entries: string[] = [];
+  try {
+    entries = readdirSync(root);
+  } catch {
+    return;
+  }
+  for (const entry of entries) makeTreeWritable(join(root, entry));
+}
+
+/** 删除目录树：先恢复可写权限再删除，避免只读权限导致 EACCES。 */
+export function removeDirTree(dir: string): void {
+  makeTreeWritable(dir);
+  rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+}
+
 async function copyLocalDirectory(sourceDir: string, destinationParent: string): Promise<void> {
-  await execFileAsync("cp", ["-R", sourceDir, destinationParent]);
+  // 用 Node 自带 cpSync 替代外部 `cp -R`：跨平台（Windows 无 cp 命令），
+  // 复制后再恢复写权限，否则源 ISO 的只读权限会让后续清理失败。
+  const destination = join(destinationParent, sourceDir.split(/[\\/]/).filter(Boolean).pop() || "grub");
+  cpSync(sourceDir, destination, { recursive: true });
+  makeTreeWritable(destination);
 }
 
 async function generateUbuntuAutoinstallIso(workDir: string, outputIso: string): Promise<void> {
@@ -554,14 +677,25 @@ export function buildWindowsConfigIsoArgs(sourceDir: string, outputIso: string, 
 }
 
 /**
- * Emits a true UDF Windows ISO. macOS ships the required UDF writer; other API hosts must
- * provide an equivalent generator before Windows raw-ISO provisioning can be enabled.
+ * 生成 Windows 应答数据盘（仅含 Autounattend.xml 等普通文件，不需要引导扇区）。
+ *
+ * 历史实现用 macOS 专属的 `hdiutil makehybrid`，导致 Windows/Linux 客户端直接抛错。
+ * 这里统一改用 xorriso（与 Ubuntu/CentOS 辅助盘同一套工具），三平台一致。
+ * 纯数据盘不需要 El Torito（-b/-no-emul-boot），参数比可引导盘更简单。
  */
 async function generateWindowsConfigIso(sourceDir: string, outputIso: string): Promise<void> {
-  if (process.platform !== "darwin") {
-    throw new Error("Windows 配置 ISO 需要 ISO 生成器；当前仅配置 macOS hdiutil，请为该 API 主机配置 genisoimage。");
-  }
-  await execFileAsync("/usr/bin/hdiutil", buildWindowsConfigIsoArgs(sourceDir, outputIso));
+  const xorriso = resolveXorrisoPath();
+  await execFileAsync(xorriso, [
+    "-as",
+    "mkisofs",
+    "-o",
+    outputIso,
+    "-J",
+    "-R",
+    "-V",
+    windowsUnattendedIsoLabel,
+    sourceDir,
+  ]);
 }
 
 /**
@@ -1093,6 +1227,35 @@ async function readSourceIsoInfo(
   };
 }
 
+/**
+ * 释放 readSourceIsoInfo 在 XenServer 上建立的临时 loop 挂载。
+ *
+ * 读取源 ISO 时以 `mount -o loop,ro` 挂到 `/tmp/vrc-source-iso-<vdi-uuid>`，
+ * 后续下载内核/引导文件都依赖该挂载点，因此只能在所有读取动作完成后释放。
+ * 若不释放，每次创建都会泄漏一个 loop 设备与挂载点，长期累积会耗尽 dom0 的 loop 资源。
+ *
+ * 失败只记录警告，不影响任务结论（ISO 可能已上传成功）。
+ */
+export async function releaseSourceIsoMount(connection: XenConnectionInput, source: Pick<SourceIsoInfo, "mountDir">): Promise<void> {
+  const mountDir = source.mountDir?.trim();
+  if (!mountDir) return;
+  try {
+    await runRemoteCommand(
+      connection,
+      [
+        `mount_dir='${escapeShellValue(mountDir)}'`,
+        'case "$mount_dir" in /tmp/vrc-source-iso-*) ;; *) exit 0 ;; esac',
+        'if mountpoint -q "$mount_dir" 2>/dev/null; then umount "$mount_dir" >/dev/null 2>&1 || umount -l "$mount_dir" >/dev/null 2>&1 || true; fi',
+        // umount -l 之后 loop 设备可能仍未释放，显式 detach 归属该挂载点的 loop。
+        'for ld in $(losetup -a 2>/dev/null | awk -F: -v d="$mount_dir" \'$0 ~ d {print $1}\'); do losetup -d "$ld" >/dev/null 2>&1 || true; done',
+        'rmdir "$mount_dir" >/dev/null 2>&1 || true',
+      ].join("\n"),
+    );
+  } catch (error) {
+    console.warn(`[xen-iso] 释放源 ISO 挂载失败（不影响任务结果）: ${mountDir}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 interface LocalBootLoaderFiles {
   isolinuxBin: string;
   vmlinuz: string;
@@ -1102,7 +1265,7 @@ interface LocalBootLoaderFiles {
 
 async function ensureLocalBootLoaderFiles(connection: XenConnectionInput, source: SourceIsoInfo): Promise<LocalBootLoaderFiles> {
   const sourceKey = `${safeFileName(source.srUuid)}__${safeFileName(source.location)}__boot`;
-  const localDir = join(cacheDir, sourceKey);
+  const localDir = join(cacheDir(), sourceKey);
   if (existsSync(localDir) && !statSync(localDir).isDirectory()) {
     rmSync(localDir, { force: true });
   }
@@ -1135,10 +1298,10 @@ async function generateCentosHttpBootIso(
   outputIso: string,
   input: XenUnattendedIsoInput,
 ): Promise<void> {
-  const workDir = join(generatedDir, `${safeFileName(input.vm.name)}-work`);
+  const workDir = join(generatedDir(), `${safeFileName(input.vm.name)}-work`);
   const isolinuxDir = join(workDir, "isolinux");
   const pxebootDir = join(workDir, "images", "pxeboot");
-  rmSync(workDir, { recursive: true, force: true });
+  removeDirTree(workDir);
   ensureDir(workDir);
   ensureDir(isolinuxDir);
   ensureDir(pxebootDir);
@@ -1204,9 +1367,9 @@ async function generateCentosKickstartBootIso(
   outputIso: string,
   input: XenUnattendedIsoInput,
 ): Promise<void> {
-  const workDir = join(generatedDir, `${safeFileName(input.vm.name)}-ks-work`);
+  const workDir = join(generatedDir(), `${safeFileName(input.vm.name)}-ks-work`);
   const isolinuxDir = join(workDir, "isolinux");
-  rmSync(workDir, { recursive: true, force: true });
+  removeDirTree(workDir);
   rmSync(outputIso, { force: true });
   ensureDir(workDir);
   ensureDir(isolinuxDir);
@@ -1272,7 +1435,7 @@ function buildInstallUrls(input: XenUnattendedIsoInput): { repoUrl: string; ksUr
 
 async function ensureLocalSourceIso(connection: XenConnectionInput, source: SourceIsoInfo): Promise<string> {
   const sourceKey = `${safeFileName(source.srUuid)}__${safeFileName(source.location)}`;
-  const localDir = join(cacheDir, sourceKey);
+  const localDir = join(cacheDir(), sourceKey);
   ensureDir(localDir);
   const localIso = join(localDir, safeFileName(source.location));
   ensureDir(dirname(localIso));
@@ -1286,8 +1449,8 @@ async function ensureLocalSourceIso(connection: XenConnectionInput, source: Sour
 
 // 基于原始 DVD ISO 增量写入 ks.cfg 和启动菜单，保留源 ISO 软件包仓库，避免下载 RPM 时依赖 VRC API。
 async function generateCentosOfflineUnattendedIso(sourceIso: string, outputIso: string, input: XenUnattendedIsoInput): Promise<void> {
-  const workDir = join(generatedDir, `${safeFileName(input.vm.name)}-offline-work`);
-  rmSync(workDir, { recursive: true, force: true });
+  const workDir = join(generatedDir(), `${safeFileName(input.vm.name)}-offline-work`);
+  removeDirTree(workDir);
   rmSync(outputIso, { force: true });
   ensureDir(workDir);
   const volumeId = await readIsoVolumeId(sourceIso);
@@ -1884,10 +2047,52 @@ function sshOptions(connection: XenConnectionInput): ConnectConfig {
   };
 }
 
-function resolveXorrisoPath(): string {
-  if (existsSync("/opt/homebrew/bin/xorriso")) return "/opt/homebrew/bin/xorriso";
-  if (existsSync("/usr/local/bin/xorriso")) return "/usr/local/bin/xorriso";
-  return "xorriso";
+/**
+ * 解析 xorriso 可执行文件路径，按以下优先级：
+ *   1) 用户在「设置 → 无人值守」中显式配置的路径（最高优先级）
+ *   2) 随应用分发的二进制（electron 打包后的 resources/bin/<platform>）
+ *   3) 系统已安装的常见路径（macOS Homebrew / Linux 发行版）
+ *   4) 回落到 PATH 中的 xorriso
+ *
+ * 这样 Windows / macOS / Linux 三个客户端都无需用户手动安装工具即可工作。
+ */
+export function resolveXorrisoPath(): string {
+  const configured = getUnattendedPreferences().xorrisoPath;
+  if (configured && existsSync(configured)) return configured;
+
+  for (const candidate of bundledXorrisoCandidates()) {
+    if (candidate && existsSync(candidate)) return candidate;
+  }
+
+  for (const candidate of platformXorrisoCandidates()) {
+    if (existsSync(candidate)) return candidate;
+  }
+
+  // 回落到 PATH（Windows 上会自动匹配 xorriso.exe）。
+  return process.platform === "win32" ? "xorriso.exe" : "xorriso";
+}
+
+/** 随包分发的 xorriso 路径候选（electron extraResources 放置位置）。 */
+function bundledXorrisoCandidates(): string[] {
+  const exe = process.platform === "win32" ? "xorriso.exe" : "xorriso";
+  const roots: string[] = [];
+  // electron 打包后：<resources>/bin/<platform-arch>/（resourcesPath 仅 Electron 运行时存在）
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  if (resourcesPath) {
+    roots.push(join(resourcesPath, "bin"));
+  }
+  // 开发/测试环境：仓库内 apps/electron/resources/bin
+  roots.push(join(process.cwd(), "apps", "electron", "resources", "bin"));
+  const platformDir = `${process.platform}-${process.arch}`;
+  return roots.flatMap((root) => [join(root, platformDir, exe), join(root, exe)]);
+}
+
+/** 系统已安装 xorriso 的常见路径（按平台）。 */
+function platformXorrisoCandidates(): string[] {
+  if (process.platform === "darwin") return ["/opt/homebrew/bin/xorriso", "/usr/local/bin/xorriso", "/usr/bin/xorriso"];
+  if (process.platform === "linux") return ["/usr/bin/xorriso", "/usr/local/bin/xorriso", "/bin/xorriso"];
+  // Windows 一般通过 PATH 或随包二进制提供，不使用固定盘符路径。
+  return [];
 }
 
 async function assertIsoGeneratorAvailable(): Promise<void> {
@@ -1895,7 +2100,10 @@ async function assertIsoGeneratorAvailable(): Promise<void> {
   try {
     await execFileAsync(xorriso, ["-version"]);
   } catch {
-    throw new Error("本机缺少 xorriso，无法生成 XenServer 无人值守启动 ISO。请先安装 xorriso 后重试。");
+    throw new Error(
+      `未找到可用的 xorriso（尝试路径：${xorriso}）。` +
+        "无人值守安装需要 xorriso 生成启动盘：可随安装包内置，或在「设置 → 无人值守」中指定 xorriso 路径。",
+    );
   }
 }
 
@@ -1959,6 +2167,66 @@ function md5Crypt(password: string, salt = "vrcinst"): string {
     final = createHash("md5").update(loop).digest();
   }
   return `${magic}${normalizedSalt}$${toCrypt64(final)}`;
+}
+
+/**
+ * 生成 SHA-512 crypt（$6$）密码哈希。
+ *
+ * Ubuntu 24.04 的 libpam 默认只接受 yescrypt / SHA-512，MD5 crypt（$1$）会被拒绝，
+ * 导致 autoinstall 写入的密码无法登录。这里按 Ulrich Drepper 的 SHA-crypt 规范实现
+ * （与 glibc crypt_r / openssl passwd -6 结果一致），供 Ubuntu 账号密码使用。
+ */
+export function sha512Crypt(password: string, salt: string): string {
+  const rounds = 5000;
+  const normalizedSalt = salt.replace(/[^./0-9A-Za-z]/g, "").slice(0, 16) || "vrcsalt";
+  const pwd = Buffer.from(password, "utf8");
+  const saltBuf = Buffer.from(normalizedSalt, "utf8");
+  const b = createHash("sha512").update(pwd).update(saltBuf).update(pwd).digest();
+  const ctx = createHash("sha512");
+  ctx.update(pwd).update(saltBuf);
+  for (let remaining = pwd.length; remaining > 64; remaining -= 64) ctx.update(b);
+  ctx.update(b.subarray(0, pwd.length % 64 || 64));
+  for (let i = pwd.length; i > 0; i >>= 1) ctx.update(i & 1 ? b : pwd);
+  let a = ctx.digest();
+  const dp = createHash("sha512");
+  for (let i = 0; i < pwd.length; i += 1) dp.update(pwd);
+  const dpDigest = dp.digest();
+  const p = Buffer.alloc(pwd.length);
+  for (let i = 0; i < pwd.length; i += 1) p[i] = dpDigest[i % 64];
+  const ds = createHash("sha512");
+  for (let i = 0; i < 16 + a[0]; i += 1) ds.update(saltBuf);
+  const dsDigest = ds.digest();
+  const s = Buffer.alloc(saltBuf.length);
+  for (let i = 0; i < saltBuf.length; i += 1) s[i] = dsDigest[i % 64];
+  let c = a;
+  for (let round = 0; round < rounds; round += 1) {
+    const rh = createHash("sha512");
+    if (round & 1) rh.update(p); else rh.update(c);
+    if (round % 3) rh.update(s);
+    if (round % 7) rh.update(p);
+    if (round & 1) rh.update(c); else rh.update(p);
+    c = rh.digest();
+  }
+  return `$6$${normalizedSalt}$${sha512Crypt64(c)}`;
+}
+
+/** SHA-crypt 规范的字节重排与 crypt-base64 编码（与 md5Crypt 的编码表不同）。 */
+function sha512Crypt64(input: Buffer): string {
+  const alphabet = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  const order: Array<[number, number, number]> = [
+    [0, 21, 42], [22, 43, 1], [44, 2, 23], [3, 24, 45], [25, 46, 4], [47, 5, 26],
+    [6, 27, 48], [28, 49, 7], [50, 8, 29], [9, 30, 51], [31, 52, 10], [53, 11, 32],
+    [12, 33, 54], [34, 55, 13], [56, 14, 35], [15, 36, 57], [37, 58, 16], [59, 17, 38],
+    [18, 39, 60], [40, 61, 19], [62, 20, 41],
+  ];
+  let out = "";
+  const enc = (b2: number, b1: number, b0: number, n: number) => {
+    let w = (b2 << 16) | (b1 << 8) | b0;
+    for (let i = 0; i < n; i += 1) { out += alphabet[w & 0x3f]; w >>= 6; }
+  };
+  for (const [x, y, z] of order) enc(input[x], input[y], input[z], 4);
+  enc(0, 0, input[63], 2);
+  return out;
 }
 
 function toCrypt64(final: Buffer): string {

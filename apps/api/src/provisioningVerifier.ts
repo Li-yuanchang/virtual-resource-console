@@ -9,6 +9,7 @@ import { isRocky9Image } from "./centosKickstart.js";
 import { enableAndVerifyProxmoxGuestAgent } from "./proxmox.js";
 import { verifyVmwareGuestTools } from "./vmware.js";
 import { prepareXenVmForInstalledBoot } from "./installSourceService.js";
+import { ubuntuLoginUsername } from "./xenserverUnattendedIso.js";
 import { normalizeGuestOsLabel } from "./guestOs.js";
 import { resolveGuestMonitoringPolicy } from "./guestMonitoringPolicy.js";
 import { resolveProvisioningReadinessStrategy } from "./provisioningReadinessStrategy.js";
@@ -194,6 +195,25 @@ async function verifyProvisioning(input: RunProvisioningVerifierInput): Promise<
         };
       }),
     );
+  } else if (isUbuntuAutoinstallRequest(input.request) && process.env.VRC_UBUNTU_SKIP_SSH === "1") {
+    // 桌面版连通性试验模式：未安装 SSH，跳过登录验收，仅以「网络可达 + 已装系统」判定成功。
+    markProvisionTaskStep(input.taskId, "verify-login", "skipped", "本次未安装 SSH（试验模式），跳过登录验收");
+    updateProvisionTaskVms(
+      input.taskId,
+      input.request.planItems.map((item) => {
+        const vm = input.created.find((created) => created.name === item.name);
+        return {
+          id: vm?.id,
+          providerId: vm?.providerId,
+          name: item.name,
+          ip: item.ip,
+          powerState: "running",
+          status: "running",
+          currentStep: "finalize",
+          message: "系统已安装并网络可达（未装 SSH）",
+        };
+      }),
+    );
   } else {
     markProvisionTaskStep(input.taskId, "verify-login", "running", "验证系统账号密码和启动状态");
     const verifyLoginStartedAt = Date.now();
@@ -201,7 +221,7 @@ async function verifyProvisioning(input: RunProvisioningVerifierInput): Promise<
     const loginResults = await Promise.all(input.request.planItems.map((item) =>
       isWindowsUnattended(input.request)
         ? verifyWindowsGuestLoginWithRetry(input.taskId, item, input.request.ipPool.gateway)
-        : verifyGuestLoginWithRetry(input.taskId, item, jumpHost, input.request.ipPool.gateway),
+        : verifyGuestLoginWithRetry(input.taskId, normalizeLoginItem(input.request, item), jumpHost, input.request.ipPool.gateway),
     ));
     input.onTiming?.("verify-login", Date.now() - verifyLoginStartedAt, {
       vmCount: input.request.planItems.length,
@@ -331,7 +351,7 @@ async function waitForGuestNetwork(input: RunProvisioningVerifierInput): Promise
       throw new Error("创建任务已结束，停止后台安装验收");
     }
     attempt += 1;
-    const restartedFromDisk = await startPoweredOffProxmoxGuests(input).catch(() => new Set<string>());
+    const restartedFromDisk = await restartInstallerPoweredOffGuests(input).catch(() => new Set<string>());
     const installingVms = await refreshXenHostInstallProgress(input).catch(() => new Set<string>());
     for (const item of Array.from(pending.values())) {
       const waitingOverlong = Date.now() >= softDeadline;
@@ -353,10 +373,19 @@ async function waitForGuestNetwork(input: RunProvisioningVerifierInput): Promise
       });
       // 网络阶段只确认目标服务响应；账号密码单独验收，避免把认证失败误报为网络超时。
       const windows = isWindowsUnattended(input.request);
+      // 桌面版连通性试验：不装 SSH 时以 ICMP 可达作为安装完成信号。
+      const ubuntuSkipSsh = isUbuntuAutoinstallRequest(input.request) && process.env.VRC_UBUNTU_SKIP_SSH === "1";
       const jumpHost = readinessStrategy.resolveJumpHost(input.connection);
-      const protocolReady = windows
-        ? await canReadWinRmHttpResponse(item.ip, windowsWinRmPort, sshVerifyTimeoutMs, jumpHost)
-        : await canReadGuestSshBanner(item.ip, 22, sshVerifyTimeoutMs, jumpHost);
+      let protocolReady: boolean;
+      if (ubuntuSkipSsh) {
+        protocolReady = jumpHost
+          ? await canPingGuestFromXenHost(item.ip, sshVerifyTimeoutMs, jumpHost).catch(() => false)
+          : false;
+      } else if (windows) {
+        protocolReady = await canReadWinRmHttpResponse(item.ip, windowsWinRmPort, sshVerifyTimeoutMs, jumpHost);
+      } else {
+        protocolReady = await canReadGuestSshBanner(item.ip, 22, sshVerifyTimeoutMs, jumpHost);
+      }
       const arpVisible = windows && readinessStrategy.supportsHostArp && jumpHost && !protocolReady
         ? await canResolveGuestArpFromXenHost(item.ip, jumpHost)
         : false;
@@ -398,11 +427,18 @@ async function waitForGuestNetwork(input: RunProvisioningVerifierInput): Promise
       // 会把任务误判成 complete（127.37 实测：rpm 还没开始下载任务已报成功）。
       // 这类安装必须等安装器 %post 回调 installed 钩子（宿主机日志出现 INSTALLED、install-guest 成功）
       // 之后才接受 SSH；offline-iso 没有 installSource，不应用此门控，保持历史验收行为。
+      //
+      // Ubuntu autoinstall 虽无 installSource，但安装阶段 subiquity live 环境同样可能开放
+      // SSH（假成功风险同类）。因此在 install-guest 步骤成功前，一律不接受 SSH banner 判定，
+      // 直到验证器确认「安装器已关机 + 磁盘有系统」并切换硬盘启动后（install-guest 标记成功）再放行。
+      const ubuntuAutoinstallPending =
+        isUbuntuAutoinstallRequest(input.request) && !isProvisionStepSuccessful(input.taskId, "install-guest");
       const linuxIsoTrackedInstall =
-        input.request.sourceType === "iso" &&
-        !isWindowsUnattended(input.request) &&
-        Boolean(item.installSource) &&
-        tracksIsoInstall;
+        (input.request.sourceType === "iso" &&
+          !isWindowsUnattended(input.request) &&
+          Boolean(item.installSource) &&
+          tracksIsoInstall) ||
+        ubuntuAutoinstallPending;
       const serviceReady = readiness.ready && !linuxIsoTrackedInstall;
       if (windows && readiness.state === "protocol-ready") {
         updateProvisionTaskVm(input.taskId, item.name, {
@@ -498,17 +534,111 @@ export function hasWindowsRemoteInitializationTimedOut(networkVisibleAt: number 
   return networkVisibleAt != null && now - networkVisibleAt >= windowsRemoteInitializationWaitMs;
 }
 
-async function startPoweredOffProxmoxGuests(input: RunProvisioningVerifierInput): Promise<Set<string>> {
-  if (input.request.providerType !== "proxmox" || input.request.installStrategy !== "kickstart") return new Set();
+/**
+ * 检测「安装器已关机」的 VM 并从系统盘重新启动。
+ *
+ * Ubuntu autoinstall 以 `shutdown: poweroff` 结束（不同于 CentOS 的 reboot --eject），
+ * 安装完成后 VM 会停机。若不感知这一状态，验证器会一直等待 SSH 直到硬超时。
+ * Proxmox kickstart 与 XenServer 的 Ubuntu 流程都需要这一步。
+ */
+async function restartInstallerPoweredOffGuests(input: RunProvisioningVerifierInput): Promise<Set<string>> {
   const restarted = new Set<string>();
-  for (const vm of input.created) {
-    const vmId = vm.id || vm.providerId;
-    if (!vmId) continue;
-    if (await startProxmoxVmFromDiskIfStopped(input.connection, vmId)) {
-      restarted.add(vm.name);
+  const isProxmoxKickstart = input.request.providerType === "proxmox" && input.request.installStrategy === "kickstart";
+  const isXenUbuntuAutoinstall = input.request.providerType === "xenserver" && input.request.installStrategy === "ubuntu-autoinstall";
+  if (!isProxmoxKickstart && !isXenUbuntuAutoinstall) return restarted;
+
+  if (isProxmoxKickstart) {
+    for (const vm of input.created) {
+      const vmId = vm.id || vm.providerId;
+      if (!vmId) continue;
+      if (await startProxmoxVmFromDiskIfStopped(input.connection, vmId)) {
+        restarted.add(vm.name);
+      }
+    }
+    return restarted;
+  }
+
+  // XenServer：仅当 install-guest 尚未判定成功、且 VM 已 halted 时才尝试从硬盘启动。
+  if (isProvisionStepSuccessful(input.taskId, "install-guest")) return restarted;
+  for (const item of input.request.planItems) {
+    const state = await readXenVmPowerState(input.connection, item.name).catch(() => undefined);
+    if (!state || state.powerState !== "halted") continue;
+    // 判定「安装已完成」：
+    // Ubuntu autoinstall 装完会 `shutdown: poweroff`。只要 VM 从 cd 引导后持续运行
+    // 超过安装所需最短时长（xenInstallerMinRunMs）再停机，即视为安装器正常完成。
+    // 注意：不通过 dom0 读取客户机磁盘判断——XenServer 6.5 上 VDI 为 lvmohba 的 LV，
+    // 在 dom0 激活读取既不可靠（LV 被 Xen 占用）又有风险（误操作运行中 VM 的盘）。
+    // 若运行时间过短即停机（< 阈值），视为引导失败/安装器崩溃，直接报错。
+    const uptimeMs = state.startedAt && state.startedAt > 0 ? Date.now() - state.startedAt : undefined;
+    if (uptimeMs !== undefined && uptimeMs < xenInstallerMinRunMs) {
+      throw new Error(
+        `虚拟机 ${item.name} 在开始安装前就停止（运行约 ${Math.round(uptimeMs / 1000)} 秒）。` +
+          "通常是从空系统盘引导失败导致：请检查安装介质与光驱引导顺序（新建 VM 必须 cd 光驱优先）。",
+      );
+    }
+    // 切回硬盘引导、弹出所有安装光驱，然后开机。
+    await prepareXenVmForInstalledBoot(input.connection, item.name).catch(() => undefined);
+    const started = await startXenVmIfHalted(input.connection, item.name).catch(() => false);
+    if (started) {
+      restarted.add(item.name);
+      markProvisionTaskStepIfUnfinished(input.taskId, "install-guest", "success", "系统安装完成，已切换硬盘启动");
     }
   }
   return restarted;
+}
+
+/** Ubuntu 安装器至少要运行这么久，才认为「关机」是正常装完而非引导崩溃。 */
+const xenInstallerMinRunMs = 120_000;
+
+
+/** 读取 XenServer VM 的电源状态与启动时间（毫秒时间戳，未运行时为 0）。 */
+async function readXenVmPowerState(
+  connection: XenConnectionInput,
+  vmName: string,
+): Promise<{ powerState: string; startedAt: number } | undefined> {
+  const output = await runHostCommand(
+    connection,
+    [
+      `vm_name='${escapeShellValue(vmName)}'`,
+      'vm_uuid="$(xe vm-list name-label="$vm_name" --minimal 2>/dev/null | tr "," " " | awk \'{print $1}\')"',
+      '[ -n "$vm_uuid" ] || { echo "MISSING"; exit 0; }',
+      'ps="$(xe vm-param-get uuid="$vm_uuid" param-name=power-state 2>/dev/null | tr -d "\\r\\n")"',
+      // last-boot-record / start-time 在 halt 后可能为 1970；用 metrics 的 start_time 更可靠，
+      // 退化时以 0 表示未知，交由上层不做时长判断。
+      'st="$(xe vm-param-get uuid="$vm_uuid" param-name=start-time 2>/dev/null | tr -d "\\r\\n")"',
+      'printf "PS\\t%s\\t%s\\n" "$ps" "$st"',
+    ].join("\n"),
+  );
+  const line = output.split(/\r?\n/).find((l) => l.startsWith("PS\t"));
+  if (!line) return undefined;
+  const [, powerState = "", startTime = ""] = line.split("\t");
+  const startedAt = parseXenTimestamp(startTime);
+  return { powerState: powerState.trim().toLowerCase(), startedAt };
+}
+
+/** 解析 XenServer 时间戳（YYYYMMDDTHH:MM:SSZ）为毫秒；无法解析或 1970 返回 0。 */
+function parseXenTimestamp(value: string): number {
+  const m = value.match(/^(\d{4})(\d{2})(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/);
+  if (!m) return 0;
+  const year = Number(m[1]);
+  if (year <= 1970) return 0;
+  return Date.UTC(year, Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+}
+
+/** 若 VM 处于 halted，则从硬盘启动；返回是否成功启动。 */
+async function startXenVmIfHalted(connection: XenConnectionInput, vmName: string): Promise<boolean> {
+  const output = await runHostCommand(
+    connection,
+    [
+      `vm_name='${escapeShellValue(vmName)}'`,
+      'vm_uuid="$(xe vm-list name-label="$vm_name" --minimal 2>/dev/null | tr "," " " | awk \'{print $1}\')"',
+      '[ -n "$vm_uuid" ] || exit 7',
+      'state="$(xe vm-param-get uuid="$vm_uuid" param-name=power-state 2>/dev/null | tr -d "\\r\\n")"',
+      '[ "$state" = "halted" ] || { echo "SKIP"; exit 0; }',
+      'xe vm-start uuid="$vm_uuid" >/dev/null 2>&1 && echo "STARTED" || { echo "FAILED"; exit 8; }',
+    ].join("\n"),
+  );
+  return output.includes("STARTED");
 }
 
 function resolveGuestNetworkWaitMs(request: VmProvisionRequest): number {
@@ -638,6 +768,7 @@ async function verifyGuestLogin(item: VmProvisionPlanItem, jumpHost?: XenConnect
     return { item, ok: false, message: `${item.name} SSH 跳板连接失败：${error instanceof Error ? error.message : String(error)}` };
   }
   return new Promise((resolve) => {
+    // 前端对 Ubuntu 强制填写新建用户名，此处兜底 root 仅防御历史请求。
     const username = item.loginUsername || "root";
     const client = new Client();
     let settled = false;
@@ -657,7 +788,15 @@ async function verifyGuestLogin(item: VmProvisionPlanItem, jumpHost?: XenConnect
         // kickstart 的 root 口令。离线安装阶段直接能 SSH 登录，但系统还没装完，绝不能放行。
         // /run/install、/run/rootfsbase、/tmp/anaconda.log 都是安装器环境的特征标记，
         // 命中即返回非零（retryable），直到重装完成后目标系统 sshd 起来才视为登录成功。
-        const installerProbe = `if [ -d /run/install ] || [ -d /run/rootfsbase ] || [ -e /tmp/anaconda.log ]; then printf 'VRC_INSTALLER_RUNNING\\n'; exit 3; fi`;
+        //
+        // Ubuntu subiquity 安装器同理：安装阶段 subiquity 会在 live 环境开放 SSH
+        // （尤其 is-remote / ssh enabled 时），特征标记为 /var/lib/subiquity、
+        // /run/subiquity、/cdrom/casper 同时存在（live 环境的 casper 挂载）。
+        // 必须一并拦截，否则会把「安装器 live 环境」误判为「装好的系统」（假成功）。
+        const installerProbe = [
+          "if [ -d /run/install ] || [ -d /run/rootfsbase ] || [ -e /tmp/anaconda.log ]; then printf 'VRC_INSTALLER_RUNNING\\n'; exit 3; fi",
+          "if [ -d /run/subiquity ] || [ -d /var/lib/subiquity ] || [ -e /run/casper/casper-bottom ]; then printf 'VRC_INSTALLER_RUNNING\\n'; exit 3; fi",
+        ].join("; ");
         client.exec(`${installerProbe}; cat /etc/os-release 2>/dev/null | head -5; uname -r${gatewayProbe}`, (error, stream) => {
           if (error) {
             finish(false, `${item.name} SSH 已连接但命令执行失败`);
@@ -741,30 +880,35 @@ export function buildBastionEnforceScript(allowFrom: string[]): string {
   const quoted = allowUsersValue.replace(/'/g, "'\\''");
   // 1) 幂等写入 AllowUsers / UseDNS；2) 回读校验完全匹配；3) 仅在校验通过后加锁。
   // 全部用 || true 保证脚本自身返回 0，结果由 VRC_BASTION_* 标记决定，避免 sshd 细节中断流程。
+  //
+  // 关键：Ubuntu 以普通用户（ubuntu，免密 sudo）登录，而 sshd_config 属 root:root 644，
+  // 直接写会 Permission denied。所有涉及 /etc/ssh/sshd_config 的读写与 chattr 都加 $SUDO。
+  // root 用户下 $SUDO 为空，行为与历史一致（CentOS 路径不受影响）。
   return [
+    'SUDO=""',
+    'if [ "$(id -u)" != "0" ]; then SUDO="sudo"; fi',
     'if [ ! -f /etc/ssh/sshd_config ]; then echo "VRC_BASTION_FAIL missing sshd_config"; exit 0; fi',
-    'if command -v chattr >/dev/null 2>&1; then chattr -i /etc/ssh/sshd_config 2>/dev/null || true; fi',
+    'if command -v chattr >/dev/null 2>&1; then $SUDO chattr -i /etc/ssh/sshd_config 2>/dev/null || true; fi',
     `want='${quoted}'`,
-    'if grep -Eq "^[#[:space:]]*AllowUsers[[:space:]]+" /etc/ssh/sshd_config; then',
-    '  sed -i.vrcbak "s|^[#[:space:]]*AllowUsers[[:space:]]*.*|AllowUsers $want|" /etc/ssh/sshd_config && rm -f /etc/ssh/sshd_config.vrcbak || true',
+    'if $SUDO grep -Eq "^[#[:space:]]*AllowUsers[[:space:]]+" /etc/ssh/sshd_config; then',
+    '  $SUDO sed -i.vrcbak "s|^[#[:space:]]*AllowUsers[[:space:]]*.*|AllowUsers $want|" /etc/ssh/sshd_config && $SUDO rm -f /etc/ssh/sshd_config.vrcbak || true',
     'else',
-    '  printf "%s\\n" "AllowUsers $want" >> /etc/ssh/sshd_config || true',
+    '  printf "%s\\n" "AllowUsers $want" | $SUDO tee -a /etc/ssh/sshd_config >/dev/null || true',
     'fi',
-    'if grep -Eq "^[#[:space:]]*UseDNS[[:space:]]+" /etc/ssh/sshd_config; then',
-    '  sed -i.vrcbak "s|^[#[:space:]]*UseDNS[[:space:]]*.*|UseDNS no|" /etc/ssh/sshd_config && rm -f /etc/ssh/sshd_config.vrcbak || true',
+    'if $SUDO grep -Eq "^[#[:space:]]*UseDNS[[:space:]]+" /etc/ssh/sshd_config; then',
+    '  $SUDO sed -i.vrcbak "s|^[#[:space:]]*UseDNS[[:space:]]*.*|UseDNS no|" /etc/ssh/sshd_config && $SUDO rm -f /etc/ssh/sshd_config.vrcbak || true',
     'else',
-    '  printf "%s\\n" "UseDNS no" >> /etc/ssh/sshd_config || true',
+    '  printf "%s\\n" "UseDNS no" | $SUDO tee -a /etc/ssh/sshd_config >/dev/null || true',
     'fi',
-    // 回读校验：必须恰好有一条 AllowUsers 且内容与期望完全一致。
-    'got="$(grep -E "^AllowUsers[[:space:]]+" /etc/ssh/sshd_config | head -1 | sed "s/^AllowUsers[[:space:]]*//;s/[[:space:]]*$//")"',
+    'got="$($SUDO grep -E "^AllowUsers[[:space:]]+" /etc/ssh/sshd_config | head -1 | sed "s/^AllowUsers[[:space:]]*//;s/[[:space:]]*$//")"',
     'if [ "$got" != "$want" ]; then echo "VRC_BASTION_FAIL allow-users mismatch:[$got]"; exit 0; fi',
-    'count="$(grep -cE "^AllowUsers[[:space:]]+" /etc/ssh/sshd_config)"',
+    'count="$($SUDO grep -cE "^AllowUsers[[:space:]]+" /etc/ssh/sshd_config)"',
     'if [ "$count" != "1" ]; then echo "VRC_BASTION_FAIL allow-users duplicated:$count"; exit 0; fi',
-    // sshd 语法自检：配置写坏会导致重启后无法登录，必须先验证再 reload。
-    'if command -v sshd >/dev/null 2>&1 && ! sshd -t 2>/dev/null; then echo "VRC_BASTION_FAIL sshd config invalid"; exit 0; fi',
-    'systemctl reload sshd >/dev/null 2>&1 || systemctl restart sshd >/dev/null 2>&1 || true',
+    'if command -v sshd >/dev/null 2>&1 && ! $SUDO sshd -t 2>/dev/null; then echo "VRC_BASTION_FAIL sshd config invalid"; exit 0; fi',
+    // Ubuntu 服务名是 ssh，CentOS 是 sshd；两者都尝试。
+    '$SUDO systemctl reload sshd >/dev/null 2>&1 || $SUDO systemctl restart sshd >/dev/null 2>&1 || $SUDO systemctl reload ssh >/dev/null 2>&1 || $SUDO systemctl restart ssh >/dev/null 2>&1 || true',
     'if command -v chattr >/dev/null 2>&1; then',
-    '  if chattr +i /etc/ssh/sshd_config 2>/dev/null; then echo "VRC_BASTION_OK locked"; else echo "VRC_BASTION_OK unlocked"; fi',
+    '  if $SUDO chattr +i /etc/ssh/sshd_config 2>/dev/null; then echo "VRC_BASTION_OK locked"; else echo "VRC_BASTION_OK unlocked"; fi',
     'else',
     '  echo "VRC_BASTION_OK unlocked"',
     'fi',
@@ -958,6 +1102,35 @@ async function installGuestTools(input: RunProvisioningVerifierInput): Promise<G
         message: "Rocky 9 走 xen_nopv 模拟设备，跳过 XenServer Tools 安装",
       });
       results.push({ item, vm, ok: true, message: `${item.name} Rocky 9 走 xen_nopv 模拟设备，跳过 xs-tools 安装` });
+      continue;
+    }
+    if (isUbuntuAutoinstallRequest(input.request)) {
+      // Ubuntu 的监控工具是 xe-guest-utilities（deb），与 CentOS 的 xs-tools（rpm）不是一回事。
+      // 实测本环境（XenServer 6.5 + Ubuntu 24.04）：
+      //   1) 平台侧无 xs-tools ISO 可挂载；
+      //   2) 旧版 xs-tools 是 CentOS/RHEL 的 rpm，Ubuntu 无法安装；
+      //   3) apt 源里的 xe-guest-utilities 需外网，而该网络隔离、外网不可达。
+      // 因此先探测 guest 内是否已自带工具服务；否则明确降级为 warning 并给出可操作原因，
+      // 绝不让「系统本身已完好可用」的任务因此判失败。将来环境可联网时，只需在此追加 apt 尝试。
+      const alreadyReady = await isXenGuestToolsServiceReadyInGuest(item, input.connection).catch(() => false);
+      if (alreadyReady) {
+        results.push({ item, vm, ok: true, message: `${item.name} 已检测到 guest 监控工具服务` });
+        continue;
+      }
+      updateProvisionTaskVm(input.taskId, item.name, {
+        status: "warning",
+        currentStep: "guest-tools",
+        message: "系统已安装完成；监控工具（xe-guest-utilities）未安装：本环境无可用安装源",
+      });
+      results.push({
+        item,
+        vm,
+        ok: false,
+        message:
+          `${item.name} 监控工具未安装（不影响系统使用）：` +
+          "Ubuntu 需 xe-guest-utilities（deb），本环境无 xs-tools ISO、旧 rpm 不兼容、且离线网络无法 apt 安装；" +
+          "系统 SSH / 网络 / sudo 均正常",
+      });
       continue;
     }
     try {
@@ -1163,14 +1336,18 @@ async function installXenToolsInGuest(item: VmProvisionPlanItem, jumpHost: XenCo
 }
 
 export function buildXenToolsGuestInstallCommand(): string {
+  // Ubuntu 以普通用户（ubuntu，免密 sudo）登录；挂载光驱、mkdir /mnt、rpm/dpkg 都需要 root。
+  // 统一用 $SUDO 前缀：root 用户下为空，普通用户下为 sudo，两条路径都兼容。
   return `
 set -e
-mkdir -p /mnt/xs-tools
+SUDO=""
+if [ "$(id -u)" != "0" ]; then SUDO="sudo"; fi
+$SUDO mkdir -p /mnt/xs-tools
 for attempt in $(seq 1 20); do
   mountpoint -q /mnt/xs-tools && break
   for device in /dev/cdrom /dev/sr0 /dev/xvdd; do
     [ -e "$device" ] || continue
-    mount "$device" /mnt/xs-tools >/dev/null 2>&1 && break
+    $SUDO mount "$device" /mnt/xs-tools >/dev/null 2>&1 && break
   done
   mountpoint -q /mnt/xs-tools && break
   sleep 1
@@ -1180,19 +1357,19 @@ installer="$(find /mnt/xs-tools -maxdepth 3 -type f \\( -name install.sh -o -nam
 [ -n "$installer" ] || { echo "xs-tools ISO 中未找到 Linux 安装器" >&2; exit 7; }
 case "$installer" in
   *.rpm)
-    rpm -Uvh --replacepkgs "$installer"
+    $SUDO rpm -Uvh --replacepkgs "$installer"
     ;;
   *)
-    sh "$installer" -n || printf 'y\\n' | sh "$installer"
+    $SUDO sh "$installer" -n || printf 'y\\n' | $SUDO sh "$installer"
     ;;
 esac
 sync
-umount /mnt/xs-tools >/dev/null 2>&1 || true
+$SUDO umount /mnt/xs-tools >/dev/null 2>&1 || true
 if command -v systemctl >/dev/null 2>&1; then
-  systemctl restart xe-linux-distribution >/dev/null 2>&1 || true
-  systemctl restart xe-daemon >/dev/null 2>&1 || true
+  $SUDO systemctl restart xe-linux-distribution >/dev/null 2>&1 || true
+  $SUDO systemctl restart xe-daemon >/dev/null 2>&1 || true
 fi
-rpm -qa | grep -Eiq 'xe-guest|xe-linux|xenserver.*tool|guest.*util' || pgrep -f 'xe-daemon|xe-linux' >/dev/null || { echo "xs-tools 安装后未检测到工具包或守护进程" >&2; exit 8; }
+rpm -qa 2>/dev/null | grep -Eiq 'xe-guest|xe-linux|xenserver.*tool|guest.*util' || pgrep -f 'xe-daemon|xe-linux' >/dev/null || { echo "xs-tools 安装后未检测到工具包或守护进程" >&2; exit 8; }
 `;
 }
 
@@ -1738,6 +1915,21 @@ function escapeShellArg(value: string): string {
 
 function isWindowsUnattended(request: VmProvisionRequest): boolean {
   return request.installStrategy === "windows-unattended";
+}
+
+/** 是否为 Ubuntu autoinstall 任务（用于适配其「装完关机」与「可选跳过 SSH」的差异）。 */
+function isUbuntuAutoinstallRequest(request: VmProvisionRequest): boolean {
+  return request.installStrategy === "ubuntu-autoinstall";
+}
+
+/**
+ * Ubuntu autoinstall 会把 root 账号映射成 ubuntu（subiquity 禁止 root 作为 identity），
+ * 验收登录必须使用同一账号，否则永远登录失败。
+ */
+function normalizeLoginItem(request: VmProvisionRequest, item: VmProvisionPlanItem): VmProvisionPlanItem {
+  if (request.installStrategy !== "ubuntu-autoinstall") return item;
+  const username = ubuntuLoginUsername(item.loginUsername);
+  return username === item.loginUsername ? item : { ...item, loginUsername: username };
 }
 
 function windowsComputerName(item: VmProvisionPlanItem): string {

@@ -80,7 +80,8 @@ import {
   saveUiBackgroundImage,
   saveUiPreferences,
 } from "./uiPreferenceStore.js";
-import { resolveXenInstallMediaMode } from "./xenserverUnattendedIso.js";
+import { resolveXenInstallMediaMode, resolveXorrisoPath } from "./xenserverUnattendedIso.js";
+import { getUnattendedPreferences, saveUnattendedPreferences, inspectUnattendedEnvironment, defaultUnattendedPreferences } from "./unattendedPreferences.js";
 import type {
   HostNode,
   IsoImage,
@@ -870,6 +871,53 @@ server.patch("/api/preferences/connection", async (request, reply) => {
 server.get("/api/provisioning/config", async () => ({
   config: getProvisioningConfig(),
 }));
+
+const unattendedPreferencesSchema = z.object({
+  workDir: z.string().max(1024).optional(),
+  cacheDir: z.string().max(1024).optional(),
+  xorrisoPath: z.string().max(1024).optional(),
+});
+
+// 无人值守安装配置：ISO 生成目录、缓存目录、xorriso 工具路径。
+// 读取时附带"解析后的实际路径"和"工具是否可用"，便于设置页直接展示诊断信息。
+server.get("/api/unattended/config", async () => {
+  let resolvedXorriso: string | null = null;
+  try {
+    resolvedXorriso = resolveXorrisoPath();
+  } catch {
+    resolvedXorriso = null;
+  }
+  return {
+    config: getUnattendedPreferences(),
+    defaults: defaultUnattendedPreferences,
+    environment: inspectUnattendedEnvironment(resolvedXorriso),
+  };
+});
+
+server.patch("/api/unattended/config", async (request, reply) => {
+  const parsed = unattendedPreferencesSchema.safeParse(request.body);
+  if (!parsed.success) {
+    return reply.status(400).send({ message: "无人值守配置格式不正确", issues: parsed.error.issues });
+  }
+  try {
+    const config = saveUnattendedPreferences(parsed.data);
+    let resolvedXorriso: string | null = null;
+    try {
+      resolvedXorriso = resolveXorrisoPath();
+    } catch {
+      resolvedXorriso = null;
+    }
+    recordAudit({
+      title: "更新无人值守配置",
+      action: "unattended.config-update",
+      request: auditRequestSummary(parsed.data),
+      status: "success",
+    });
+    return { config, environment: inspectUnattendedEnvironment(resolvedXorriso) };
+  } catch (error) {
+    return reply.status(500).send({ message: error instanceof Error ? error.message : "保存无人值守配置失败" });
+  }
+});
 
 server.get("/api/runtime-policy", async () => ({
   policy: getRuntimePolicy(),

@@ -8681,6 +8681,13 @@ button:focus-visible,
   background: var(--vrc-terminal-surface);
 }
 
+/* 独立控制台弹窗（从 VM 列表超链接打开，非内嵌）的 noVNC 画面需要左右呼吸间距。
+   CLI（xterm）模式保持 padding:0——TerminalConsole 组件自带 15px 内边距，叠加会双重留白。
+   内嵌模式由优先级更高的 `.console-dialog.is-console-embedded .console-frame` 单独处理。 */
+.console-dialog:not(.is-console-cli):not(.is-console-embedded) .console-frame {
+  padding: 8px;
+}
+
 .console-clipboard-capture {
   position: absolute;
   left: -9999px;

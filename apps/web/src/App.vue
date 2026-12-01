@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
-import { ArrowLeft, Brush, Check, Connection, Delete, Download, InfoFilled, Loading, Picture, Plus, Refresh, Search, Setting, Tickets, Upload } from "@element-plus/icons-vue";
+import { ArrowLeft, Box, Brush, Check, Connection, Delete, Download, InfoFilled, Loading, Picture, Plus, Refresh, Search, Setting, Tickets, Upload } from "@element-plus/icons-vue";
 import { ElMessage } from "element-plus";
 import ActivityLogTable from "./components/ActivityLogTable.vue";
 import ConsoleDialog from "./components/ConsoleDialog.vue";
@@ -282,7 +282,7 @@ type ConsoleQuality = "auto" | "high" | "smooth";
 type WatermarkScope = "console" | "workspace";
 type WatermarkDensity = "sparse" | "standard" | "dense";
 type WorkspaceMode = "empty" | "overview" | "connection" | "settings";
-type SettingsPanel = "appearance" | "connection" | "templates" | "ipPools" | "chromeExtension" | "updates" | "maintenance" | "logs";
+type SettingsPanel = "appearance" | "connection" | "templates" | "ipPools" | "chromeExtension" | "updates" | "maintenance" | "unattended" | "logs";
 type StorageDisplayMode = "overall" | "hba-lvm";
 type VmPowerFilter = "all" | "running" | "stopped";
 type TableSortOrder = "ascending" | "descending" | null;
@@ -852,6 +852,27 @@ const vmScheduleSelectedVms = ref<VmNode[]>([]);
 const provisioningSubmitting = ref(false);
 const provisioningProgress = ref<ProvisioningProgressState | null>(null);
 const activeProvisionTask = ref<ProvisionTask | null>(null);
+// 后端仍在 running/pending 的创建任务（与创建弹窗是否打开无关）。
+// 用于 VM 列表判断「该 VM 是否仍在安装中」，决定控制台走 noVNC 还是 xterm。
+const runningProvisionTasks = ref<ProvisionTask[]>([]);
+let runningProvisionTasksTimer: number | undefined;
+// 拉取后端仍在进行中的创建任务（不依赖创建弹窗是否打开）。
+// 用于 VM 列表判断该 VM 是否仍在安装中，从而让控制台走 noVNC 而非 xterm。
+async function refreshRunningProvisionTasks() {
+  try {
+    const response = await postJson<{ tasks: ProvisionTask[] }>("/api/provisioning/tasks?limit=50", undefined, "GET");
+    runningProvisionTasks.value = (response.tasks ?? []).filter(
+      (task) => task.status === "running" || task.status === "pending",
+    );
+  } catch {
+    // 静默失败：控制台判定只做增强，不应影响主流程。
+  }
+}
+function startRunningProvisionTasksPolling() {
+  if (runningProvisionTasksTimer) return;
+  void refreshRunningProvisionTasks();
+  runningProvisionTasksTimer = window.setInterval(refreshRunningProvisionTasks, 5000);
+}
 const hostDetailVisible = ref(false);
 const selectedVmIds = ref<string[]>([]);
 const hostOverviewRows = ref<HostOverviewRow[]>([]);
@@ -860,6 +881,17 @@ const selectedHostOverviewKey = ref("");
 const overviewSelectedRows = ref<HostOverviewRow[]>([]);
 const workspaceMode = ref<WorkspaceMode>("empty");
 const settingsPanel = ref<SettingsPanel>("appearance");
+// 无人值守安装配置（ISO 生成目录 / 缓存目录 / xorriso 路径），后端持久化。
+interface UnattendedConfig { workDir: string; cacheDir: string; xorrisoPath: string; }
+interface UnattendedEnvironment {
+  workDir: string; cacheDir: string; workDirExists: boolean; cacheDirExists: boolean;
+  xorrisoPath: string; xorrisoConfigured: string;
+}
+const unattendedConfigDraft = ref<UnattendedConfig>({ workDir: "", cacheDir: "", xorrisoPath: "" });
+const unattendedDefaults = ref<UnattendedConfig>({ workDir: "", cacheDir: "", xorrisoPath: "" });
+const unattendedEnvironment = ref<UnattendedEnvironment | null>(null);
+const unattendedLoading = ref(false);
+const unattendedSaving = ref(false);
 const appearanceConsolePreviewMode = ref<ConsolePreviewMode>("graphical");
 const ipPoolPolicy = ref<IpPoolPolicy>({ defaultDns: [], ipPools: [] });
 const ipPoolDefaultDnsText = ref("");
@@ -1105,10 +1137,25 @@ const activeConsoleProvisionTask = computed(() =>
   consoleProvisionTaskId.value && activeProvisionTask.value?.id === consoleProvisionTaskId.value ? activeProvisionTask.value : null,
 );
 const activeProvisioningConsoleVmIds = computed(() => {
-  const task = activeProvisionTask.value;
-  if (!task) return [];
-  return task.vms
-    .flatMap((vm) => [vm.providerId, vm.id, vm.name].filter((value): value is string => Boolean(value)));
+  // 供 VM 列表判断「该 VM 是否仍在创建/安装中」，从而决定控制台走 noVNC 还是 xterm。
+  //
+  // 关键：不能只依赖 activeProvisionTask——创建弹窗关闭时它会被清空。
+  // 必须合并后端仍在 running/pending 的任务，否则「弹窗已关、系统还在装」时，
+  // Ubuntu 会按 guestOs 被判成 CLI，错误打开 xterm 而非 noVNC。
+  const ids = new Set<string>();
+  const tasks = [activeProvisionTask.value, ...runningProvisionTasks.value].filter(
+    (task): task is ProvisionTask => Boolean(task),
+  );
+  for (const task of tasks) {
+    // 终态任务不再强制 noVNC：装完后按正常系统策略选择控制台。
+    if (task.status !== "running" && task.status !== "pending") continue;
+    for (const vm of task.vms) {
+      for (const value of [vm.providerId, vm.id, vm.name]) {
+        if (value) ids.add(value);
+      }
+    }
+  }
+  return Array.from(ids);
 });
 function buildProvisionConsoleTargets(task: ProvisionTask | null) {
   if (!task) return [];
@@ -1685,6 +1732,7 @@ onMounted(async () => {
   }
   void loadIpPoolPolicy();
   void initializeDesktopUpdateReminder();
+  startRunningProvisionTasksPolling();
   connectInventoryEvents();
   await loadStoredConnections();
   const launchConnection = consumeChromeExtensionLaunchConnection();
@@ -1719,6 +1767,10 @@ onBeforeUnmount(() => {
   inventoryEventResourceRefreshTimer = undefined;
   for (const timer of provisioningPollTimers.values()) clearTimeout(timer);
   provisioningPollTimers.clear();
+  if (runningProvisionTasksTimer) {
+    window.clearInterval(runningProvisionTasksTimer);
+    runningProvisionTasksTimer = undefined;
+  }
   for (const timer of vmSearchRefreshTimers) clearTimeout(timer);
   vmSearchRefreshTimers.clear();
   for (const timer of inventorySnapshotRefreshTimers) clearTimeout(timer);
@@ -2259,6 +2311,50 @@ function applyIpPoolPolicy(policy: Partial<IpPoolPolicy> | undefined, selectedId
   ipPoolSelectedId.value = selectedId && normalized.ipPools.some((item) => item.id === selectedId) ? selectedId : normalized.ipPools[0]?.id ?? "";
   ipPoolPolicyRevision.value += 1;
   syncIpPoolDraftFromSelection();
+}
+
+/** 读取无人值守配置（含解析后的实际路径与工具可用性）。 */
+async function loadUnattendedConfig() {
+  unattendedLoading.value = true;
+  try {
+    const result = await postJson<{
+      config: UnattendedConfig;
+      defaults: UnattendedConfig;
+      environment: UnattendedEnvironment;
+    }>("/api/unattended/config", undefined, "GET");
+    unattendedConfigDraft.value = { ...result.config };
+    unattendedDefaults.value = { ...result.defaults };
+    unattendedEnvironment.value = result.environment;
+  } catch (error) {
+    showToast("warning", error instanceof Error ? error.message : "读取无人值守配置失败");
+  } finally {
+    unattendedLoading.value = false;
+  }
+}
+
+/** 保存无人值守配置。留空表示使用默认路径 / 自动探测工具。 */
+async function saveUnattendedConfig() {
+  unattendedSaving.value = true;
+  try {
+    const result = await postJson<{ config: UnattendedConfig; environment: UnattendedEnvironment }>(
+      "/api/unattended/config",
+      unattendedConfigDraft.value,
+      "PATCH",
+    );
+    unattendedConfigDraft.value = { ...result.config };
+    unattendedEnvironment.value = result.environment;
+    showToast("success", "无人值守配置已保存");
+  } catch (error) {
+    showToast("warning", error instanceof Error ? error.message : "保存无人值守配置失败");
+  } finally {
+    unattendedSaving.value = false;
+  }
+}
+
+/** 重置为默认（清空用户配置）。 */
+async function resetUnattendedConfig() {
+  unattendedConfigDraft.value = { workDir: "", cacheDir: "", xorrisoPath: "" };
+  await saveUnattendedConfig();
 }
 
 async function loadIpPoolPolicy() {
@@ -7762,6 +7858,10 @@ function normalizePort(value: unknown, providerType: ProviderType) {
               <span>更新</span>
               <i v-if="hasPendingDesktopUpdate" class="settings-update-dot nav-dot" aria-hidden="true"></i>
             </button>
+            <button type="button" :class="{ active: settingsPanel === 'unattended' }" @click="settingsPanel = 'unattended'; loadUnattendedConfig()">
+              <el-icon><Box /></el-icon>
+              <span>无人值守</span>
+            </button>
             <button type="button" :class="{ active: settingsPanel === 'maintenance' }" @click="settingsPanel = 'maintenance'">
               <el-icon><Setting /></el-icon>
               <span>维护</span>
@@ -8673,6 +8773,47 @@ serverStore: disabled</pre>
             <UpdateCenterPanel :runtime-mode="apiRuntimeMode" />
           </section>
 
+          <section v-else-if="settingsPanel === 'unattended'" class="settings-workspace-content settings-workspace-content--single">
+            <section class="settings-card">
+              <div class="settings-card-head">
+                <div>
+                  <strong>无人值守安装</strong>
+                  <span>用于生成任务级启动盘（Windows 应答盘 / Ubuntu CIDATA / CentOS Kickstart）。原版系统镜像始终只读，不会被修改。</span>
+                </div>
+              </div>
+              <div class="settings-form-grid connection-settings-form">
+                <label class="settings-field is-wide">
+                  <span>临时工作目录</span>
+                  <el-input v-model="unattendedConfigDraft.workDir" :placeholder="`默认：${unattendedDefaults.workDir || '数据目录/generated-isos'}`" autocomplete="off" />
+                </label>
+                <label class="settings-field is-wide">
+                  <span>ISO 缓存目录</span>
+                  <el-input v-model="unattendedConfigDraft.cacheDir" :placeholder="`默认：${unattendedDefaults.cacheDir || '数据目录/iso-cache'}`" autocomplete="off" />
+                </label>
+                <label class="settings-field is-wide">
+                  <span>xorriso 可执行文件路径</span>
+                  <el-input v-model="unattendedConfigDraft.xorrisoPath" placeholder="留空自动探测（随包内置 → 系统路径 → PATH）" autocomplete="off" />
+                </label>
+              </div>
+              <p class="settings-field-hint" style="margin: 4px 0 0; font-size: 12px; color: var(--vrc-text-muted);">
+                目录留空使用默认值；支持 ~ 展开为主目录。xorriso 留空时优先使用安装包内置版本。
+              </p>
+              <div v-if="unattendedEnvironment" class="settings-field-hint" style="margin-top: 12px; font-size: 12px; color: var(--vrc-text-muted); line-height: 1.8;">
+                <div>实际工作目录：<code>{{ unattendedEnvironment.workDir }}</code>（{{ unattendedEnvironment.workDirExists ? "已存在" : "尚未创建" }}）</div>
+                <div>实际缓存目录：<code>{{ unattendedEnvironment.cacheDir }}</code>（{{ unattendedEnvironment.cacheDirExists ? "已存在" : "尚未创建" }}）</div>
+                <div>
+                  已解析 xorriso：
+                  <code v-if="unattendedEnvironment.xorrisoPath">{{ unattendedEnvironment.xorrisoPath }}</code>
+                  <span v-else style="color: var(--vrc-danger);">未找到 —— 无人值守任务将无法生成启动盘</span>
+                </div>
+              </div>
+              <div class="settings-actions connection-settings-actions">
+                <el-button :loading="unattendedLoading" @click="loadUnattendedConfig">{{ unattendedLoading ? "读取中" : "重新读取" }}</el-button>
+                <el-button @click="resetUnattendedConfig">恢复默认</el-button>
+                <el-button class="primary" :loading="unattendedSaving" @click="saveUnattendedConfig">{{ unattendedSaving ? "保存中" : "保存" }}</el-button>
+              </div>
+            </section>
+          </section>
           <section v-else-if="settingsPanel === 'maintenance'" class="settings-workspace-content settings-workspace-content--single maintenance-settings">
             <section class="settings-card maintenance-card">
               <div class="settings-card-head settings-section-head maintenance-card-head">

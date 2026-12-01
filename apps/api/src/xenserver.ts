@@ -1417,7 +1417,10 @@ elif [ "$VRC_INSTALL_MEDIA_MODE" = "ubuntu-autoinstall" ]; then
   # 桌面 ISO 由 subiquity 识别为安装源。Ubuntu 不走 PV 参数，保持 viridian=false。
   attach_iso_auto "$vm_uuid" "$VRC_AUX_ISO_UUID" true
   attach_iso_auto "$vm_uuid" "$VRC_ISO_UUID" false
-  xe vm-param-set uuid="$vm_uuid" HVM-boot-params:order=dc platform:viridian=false >/dev/null 2>&1 || true
+  # 引导顺序必须是 cd（光驱优先）：新建 VM 系统盘为空，dc 会先试空盘，
+  # Xen 不会落回 CD，而是判定引导失败并关机（实测 9 秒内 crash，ks.cfg 从未被请求）。
+  # 与 CentOS 无人值守一致；装完由 prepareXenVmForInstalledBoot 切回 dc 再从硬盘重启。
+  xe vm-param-set uuid="$vm_uuid" HVM-boot-params:order=cd platform:viridian=false >/dev/null 2>&1 || true
 elif should_use_unattended_install "$template_name"; then
   xe vm-param-set uuid="$vm_uuid" HVM-boot-policy="BIOS order" >/dev/null 2>&1 || true
   prepare_unattended_install "$vm_uuid" "$template_name"
