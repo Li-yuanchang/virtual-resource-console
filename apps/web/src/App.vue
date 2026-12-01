@@ -8798,13 +8798,17 @@ serverStore: disabled</pre>
               <p class="settings-field-hint" style="margin: 4px 0 0; font-size: 12px; color: var(--vrc-text-muted);">
                 目录留空使用默认值；支持 ~ 展开为主目录。xorriso 留空时优先使用安装包内置版本。
               </p>
+              <div class="settings-field-hint" style="margin-top: 8px; font-size: 12px; color: var(--vrc-text-muted); line-height: 1.8;">
+                <div><strong>工具来源：</strong>macOS / Windows 客户端已内置 xorriso，无需安装；</div>
+                <div>Linux 客户端请先安装：<code>sudo apt install xorriso</code>（Debian/Ubuntu）或 <code>sudo yum install xorriso</code>（CentOS/RHEL）。</div>
+              </div>
               <div v-if="unattendedEnvironment" class="settings-field-hint" style="margin-top: 12px; font-size: 12px; color: var(--vrc-text-muted); line-height: 1.8;">
                 <div>实际工作目录：<code>{{ unattendedEnvironment.workDir }}</code>（{{ unattendedEnvironment.workDirExists ? "已存在" : "尚未创建" }}）</div>
                 <div>实际缓存目录：<code>{{ unattendedEnvironment.cacheDir }}</code>（{{ unattendedEnvironment.cacheDirExists ? "已存在" : "尚未创建" }}）</div>
                 <div>
                   已解析 xorriso：
                   <code v-if="unattendedEnvironment.xorrisoPath">{{ unattendedEnvironment.xorrisoPath }}</code>
-                  <span v-else style="color: var(--vrc-danger);">未找到 —— 无人值守任务将无法生成启动盘</span>
+                  <span v-else style="color: var(--vrc-danger);">未找到 —— 请安装 xorriso，或在上方指定其完整路径</span>
                 </div>
               </div>
               <div class="settings-actions connection-settings-actions">

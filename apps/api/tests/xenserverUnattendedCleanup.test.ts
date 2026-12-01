@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { makeTreeWritable, removeDirTree } from "../src/xenserverUnattendedIso.js";
+import { makeTreeWritable, removeDirTree, bundledXorrisoPlatformDir } from "../src/xenserverUnattendedIso.js";
 
 /**
  * 回归背景：源 ISO 以 `mount -o loop,ro` 只读挂载，其 boot/grub 目录是 555。
@@ -110,4 +110,13 @@ test("install source cleanup releases the source ISO mount at task end", async (
   const body = source.slice(start, start + 1200);
   assert.match(body, /releaseSourceIsoMount/, "任务结束清理必须释放源 ISO 挂载");
   assert.match(body, /sourceInfo\?\.mountDir|mountDir/, "需从安装源记录取挂载点");
+});
+
+test("bundled xorriso platform dir matches the resources/bin layout", () => {
+  // 回归背景：仓库里随包目录叫 mac-arm64 / mac-x64 / win-x64，
+  // 但旧代码用 `${process.platform}-${process.arch}` 推导出 darwin-arm64 / win32-x64，
+  // 两者对不上 → Windows/macOS 客户端永远找不到随包 xorriso。
+  assert.equal(bundledXorrisoPlatformDir("darwin", "arm64"), "mac-arm64");
+  assert.equal(bundledXorrisoPlatformDir("darwin", "x64"), "mac-x64");
+  assert.equal(bundledXorrisoPlatformDir("win32", "x64"), "win-x64");
 });

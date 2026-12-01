@@ -505,8 +505,14 @@ export function buildUbuntuBootGrubConfig(input: XenUnattendedIsoInput): string 
   ].join("\n");
 }
 
-// cloud-init user-data 的 late-commands 项，与 r19 在 XenServer 6.5 上验证通过的写法逐字一致。
-const ubuntuGrubPersistCommand = String.raw`"curtin in-target -- bash -c 'sed -i \"s/^GRUB_CMDLINE_LINUX=.*/GRUB_CMDLINE_LINUX=\\\"net.ifnames=0 biosdevname=0 console=ttyS0,115200n8 nopv xen_emul_unplug=never notsc clocksource=hpet acpi_skip_timer_override\\\"/\" /etc/default/grub; sed -i \"s/^#\\?GRUB_TERMINAL=.*/GRUB_TERMINAL=serial/\" /etc/default/grub; grep -q \"^GRUB_TERMINAL=\" /etc/default/grub || echo GRUB_TERMINAL=serial >> /etc/default/grub; update-grub || true'"`;
+// cloud-init user-data 的 late-commands 项：把磁盘引导所需内核参数固化到 /etc/default/grub。
+//
+// 关键：必须保留 console=tty0（VGA/BIOS 屏幕）与 console=ttyS0（串口）双路输出，
+// 并删除 GRUB_TERMINAL=serial：
+//   1) 只写 ttyS0 → 内核日志全走串口，XenServer VNC 控制台永久黑屏，
+//      用户只能看到光标闪烁（实测踩坑）；
+//   2) GRUB_TERMINAL=serial → GRUB 菜单只渲染到串口，VNC 里连引导菜单都看不到。
+const ubuntuGrubPersistCommand = String.raw`"curtin in-target -- bash -c 'sed -i \"s/^GRUB_CMDLINE_LINUX=.*/GRUB_CMDLINE_LINUX=\\\"net.ifnames=0 biosdevname=0 console=tty0 console=ttyS0,115200n8 nopv xen_emul_unplug=never notsc clocksource=hpet acpi_skip_timer_override\\\"/\" /etc/default/grub; sed -i \"/^GRUB_TERMINAL=/d\" /etc/default/grub; grep -q \"^GRUB_CMDLINE_LINUX_DEFAULT=\" /etc/default/grub || echo GRUB_CMDLINE_LINUX_DEFAULT=\\\"console=tty0 console=ttyS0,115200n8\\\" >> /etc/default/grub; update-grub || true'"`;
 
 function buildUbuntuMetaData(input: XenUnattendedIsoInput): string {
   const hostname = buildUbuntuHostname(input.vm.name);
@@ -2072,6 +2078,23 @@ export function resolveXorrisoPath(): string {
   return process.platform === "win32" ? "xorriso.exe" : "xorriso";
 }
 
+/**
+ * 随包二进制使用的平台子目录名。
+ *
+ * 注意：`apps/electron/resources/bin` 采用 `mac-arm64` / `mac-x64` / `win-x64` 命名，
+ * 而不是直接用 `${process.platform}-${process.arch}`（后者会得到 darwin-arm64 / win32-x64）。
+ * 两者必须严格一致，否则运行时永远找不到随包 xorriso（历史 bug：目录叫 mac-* 却按 darwin-* 查找）。
+ */
+export function bundledXorrisoPlatformDir(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string {
+  if (platform === "darwin") return arch === "arm64" ? "mac-arm64" : "mac-x64";
+  if (platform === "win32") return "win-x64";
+  // Linux 等其它平台当前不随包分发，保留常规命名（找不到时回落到系统路径）。
+  return `${platform}-${arch}`;
+}
+
 /** 随包分发的 xorriso 路径候选（electron extraResources 放置位置）。 */
 function bundledXorrisoCandidates(): string[] {
   const exe = process.platform === "win32" ? "xorriso.exe" : "xorriso";
@@ -2083,8 +2106,12 @@ function bundledXorrisoCandidates(): string[] {
   }
   // 开发/测试环境：仓库内 apps/electron/resources/bin
   roots.push(join(process.cwd(), "apps", "electron", "resources", "bin"));
-  const platformDir = `${process.platform}-${process.arch}`;
-  return roots.flatMap((root) => [join(root, platformDir, exe), join(root, exe)]);
+  // 首选用约定的 mac-*/win-* 目录；同时兼容裸 ${platform}-${arch} 命名，防御目录被改名。
+  const dirNames = [bundledXorrisoPlatformDir(), `${process.platform}-${process.arch}`];
+  return roots.flatMap((root) => [
+    ...dirNames.map((dir) => join(root, dir, exe)),
+    join(root, exe),
+  ]);
 }
 
 /** 系统已安装 xorriso 的常见路径（按平台）。 */
@@ -2100,9 +2127,12 @@ async function assertIsoGeneratorAvailable(): Promise<void> {
   try {
     await execFileAsync(xorriso, ["-version"]);
   } catch {
+    const installHint =
+      process.platform === "linux"
+        ? "Linux 请先安装：sudo apt install xorriso（Debian/Ubuntu）或 sudo yum install xorriso（CentOS/RHEL）。"
+        : "可随安装包内置，或在「设置 → 无人值守」中指定 xorriso 完整路径。";
     throw new Error(
-      `未找到可用的 xorriso（尝试路径：${xorriso}）。` +
-        "无人值守安装需要 xorriso 生成启动盘：可随安装包内置，或在「设置 → 无人值守」中指定 xorriso 路径。",
+      `未找到可用的 xorriso（尝试路径：${xorriso}）。无人值守安装需要 xorriso 生成启动盘。${installHint}`,
     );
   }
 }
