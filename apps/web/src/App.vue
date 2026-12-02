@@ -8227,7 +8227,7 @@ function normalizePort(value: unknown, providerType: ProviderType) {
                 <div class="appearance-console-preview" aria-label="Linux CLI 样式预览">
                   <div class="appearance-console-preview-toolbar"><span>centos-stream-9</span><small>xterm · 策略命中后使用</small></div>
                   <div class="appearance-terminal-content">
-                    <span class="muted">Last login: Tue Jul 22 01:16:42 from 192.168.2.18</span>
+                    <span class="muted">Last login: Tue Jul 22 01:16:42 from 203.0.113.18</span>
                     <span><em>[root@vrc-node ~]#</em> systemctl status qemu-guest-agent</span>
                     <span class="success">● qemu-guest-agent.service - QEMU Guest Agent</span>
                     <span class="muted">&nbsp;&nbsp;&nbsp;Active: active (running) since Tue 2026-07-22 00:42:08 CST</span>
@@ -8743,7 +8743,7 @@ serverStore: disabled</pre>
                       </label>
                       <label class="settings-field is-full">
                         <span>Host</span>
-                        <el-input v-model="chromeExtensionDraftConnection.host" placeholder="10.12.8.21" autocomplete="off" />
+                        <el-input v-model="chromeExtensionDraftConnection.host" placeholder="192.0.2.21" autocomplete="off" />
                       </label>
                       <label class="settings-field">
                         <span>用户名</span>

@@ -268,7 +268,12 @@ async function probeNode(summary: { id: string; host: string; name?: string }): 
   } catch {
     // 探测失败本身视为不可达，交由统一判定
   }
-  const target = cifsMounts.find((item) => item.source.includes("192.168.2.8")) ?? cifsMounts[0];
+  // 选择"代表挂载点"用于判定整体状态。宿主机可能同时挂了多个 CIFS（其它共享目录、备份盘等），
+  // 不能只取第一个，也不能识别某台特定 NAS 的地址（历史实现曾写死某个内网 IP，换环境即失效）。
+  // XenAPI 把 SR 统一挂在 /var/run/sr-mount/<sr-uuid>，因此优先用 SMB ISO 库的 SR uuid 精确匹配；
+  // 匹配不到时退回第一个 CIFS 挂载点。
+  const srUuid = smbSr[0] || "";
+  const target = (srUuid && cifsMounts.find((item) => item.mountPath.includes(srUuid))) || cifsMounts[0];
   const reachable = reach[target.mountPath] === "ok";
   if (reachable && !stuck.length) {
     return { ...withStuck, status: "healthy", mountPath: target.mountPath, message: "挂载正常，可读写目录" };

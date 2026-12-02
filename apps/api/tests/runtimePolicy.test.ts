@@ -78,3 +78,22 @@ test("disables name inference when the IP pool file is unavailable", () => {
   assert.equal(policy.managedIpPattern, "");
   assert.equal(inferIpv4FromName("127.123_windows", policy), "");
 });
+
+test("堡垒机白名单没有内置默认地址，只能来自 IP 池配置", () => {
+  // 回归背景：源码里曾写死某套环境的两个内网 IP 作为 bastionAllowFrom 默认值，造成两个问题：
+  //   1) 未配置白名单的部署会把别人的地址写进各自 VM 的 sshd AllowUsers，自家堡垒机被挡在外面，
+  //      安装收尾的 SSH 登录验证直接失败；
+  //   2) 内网地址被带到公开仓库。
+  // 因此没有配置时必须是空数组（= 不限制来源），绝不能有硬编码地址。
+  const withoutPolicy = createRuntimePolicy();
+  assert.deepEqual(withoutPolicy.provisioning.bastionAllowFrom, []);
+
+  // 配置了才生效，且完全以配置为准。
+  const configured = createRuntimePolicy({
+    defaultDns: ["192.0.2.53"],
+    bastionAccessEnabled: true,
+    bastionAllowFrom: ["192.0.2.10"],
+    ipPools: [createIpPool("192.0.2")],
+  });
+  assert.deepEqual(configured.provisioning.bastionAllowFrom, ["192.0.2.10"]);
+});

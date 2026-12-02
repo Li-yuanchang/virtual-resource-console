@@ -42,3 +42,11 @@ runtime-policy.local.json
 ip-pools.json
 ip-pools.local.json
 config/*.local.json
+
+# Local debugging scripts and ad-hoc probes.
+# 这些脚本里通常写死了内网主机地址、并直接解密连接密码，只属于本机排查用途，
+# 绝不能提交（历史上靠每次手工精确 git add 才没带上，git add -A 会误入）。
+/.workbuddy/
+/.[a-z]*.cjs
+/main.cjs
+/apps/electron/.electron-dist/

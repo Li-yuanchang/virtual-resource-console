@@ -27,9 +27,12 @@ export interface RuntimePolicy {
 
 const defaultRootPasswordTemplate = "root@{third}.{fourth}";
 
-// 堡垒机地址与 VRC 本机地址：绑定后 sshd 只放行这些来源，
-// 必须包含 VRC 自身的访问来源，否则安装收尾的 SSH 验证会被自己拦掉。
-const defaultBastionAllowFrom = ["192.168.130.3", "192.168.19.14"];
+// 堡垒机白名单没有通用默认值：它取决于每套部署的堡垒机/VRC 实际来源地址，
+// 只能由用户在「设置 → IP 池」或 ip-pools.json 的 bastionAllowFrom 中配置。
+// 历史问题：此处曾写死某套环境的两个内网地址，导致未配置白名单的部署被写入错误来源，
+// 自家堡垒机反被 sshd 的 AllowUsers 挡在外面、安装收尾登录验证直接失败，同时把内网地址带进了公开仓库。
+// 因此这里保持空数组：空表示"不限制来源"，由配置层决定实际白名单。
+const defaultBastionAllowFrom: string[] = [];
 
 /**
  * Returns the runtime policy derived from the current IP pool configuration.
