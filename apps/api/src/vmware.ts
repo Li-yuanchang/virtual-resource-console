@@ -9,6 +9,7 @@ import { buildDiagnosticRepairActions, concludeHostDiagnostics, formatBytes, per
 import { normalizeStorageCapacity } from "./storageCapacity.js";
 import { describeStorageRepository } from "./storageRepositoryProfile.js";
 import { ensureVmwareCentosBootFiles, generateVmwareCentosKickstartIso, removeLocalVmwareKickstartIso } from "./vmwareUnattendedIso.js";
+import { ensureVmwareKylinBootFiles, generateVmwareKylinKickstartIso, isKylinImage, removeLocalVmwareKylinKickstartIso, resolveKylinVmToolsRpmDir } from "./vmwareKylinUnattendedIso.js";
 import type {
   HostDiagnosticCheck,
   HostDiagnosticStatus,
@@ -41,7 +42,7 @@ import type {
   XenConnectionInput,
 } from "./types.js";
 import { assertVmRenameCurrentName, assertVmRenameNameAvailable, normalizeVmRenameInput } from "./vmRename.js";
-import { normalizeGuestOsLabel } from "./guestOs.js";
+import { normalizeGuestOsLabel, normalizeGuestOsLabelFromIsoName } from "./guestOs.js";
 
 type XmlValue = any;
 
@@ -233,6 +234,7 @@ export class VmwareProvider implements VirtualizationProvider<XenConnectionInput
         "name",
         "config.uuid",
         "config.instanceUuid",
+        "config.annotation",
         "config.guestFullName",
         "config.guestId",
         "config.hardware.numCPU",
@@ -561,23 +563,35 @@ export class VmwareProvider implements VirtualizationProvider<XenConnectionInput
     const images = await this.listIsoImages(input);
     const iso = images.find((item) => item.id === request.isoId || item.providerId === request.isoId);
     if (!iso) throw new Error(`未找到 VMware 系统 ISO：${request.isoName || request.isoId}`);
-    if (!iso.name.toLowerCase().includes("centos-7")) {
-      throw new Error("当前 VMware 无人值守安装仅支持 CentOS 7 ISO。");
+    const kylin = isKylinImage(iso.name);
+    if (!kylin && !iso.name.toLowerCase().includes("centos-7")) {
+      throw new Error("当前 VMware 无人值守安装仅支持 CentOS 7 或麒麟 V10 ISO。");
     }
     const session = await VmwareSoapSession.login(input);
     const created: VmProvisionCreatedVm[] = [];
     try {
       const placement = await session.resolveCreatePlacement(request, iso);
-      const bootFiles = await ensureVmwareCentosBootFiles({
-        cacheKey: `${request.connectionId || input.host}|${iso.storageRepository}|${iso.path || iso.providerId}|${iso.sizeBytes || 0}`,
-        readRange: (start, end) => session.readDatastoreRange(placement.datacenterName, iso.storageRepository, iso.path || iso.name, start, end),
-      });
+      const cacheKey = `${request.connectionId || input.host}|${iso.storageRepository}|${iso.path || iso.providerId}|${iso.sizeBytes || 0}`;
+      const readRange = (start: number, end: number) =>
+        session.readDatastoreRange(placement.datacenterName, iso.storageRepository, iso.path || iso.name, start, end);
+      // 麒麟与 CentOS 走两套独立的引导介质生成器：麒麟必须 isohybrid + inst.text + nomodeset，
+      // CentOS 沿用已验证的小盘方案，两者互不影响。
+      const kylinBootFiles = kylin ? await ensureVmwareKylinBootFiles({ cacheKey, readRange }) : undefined;
+      const centosBootFiles = kylin ? undefined : await ensureVmwareCentosBootFiles({ cacheKey, readRange });
       for (const item of request.planItems) {
-        const generated = await generateVmwareCentosKickstartIso({
-          bootFiles,
-          vm: item,
-          ipPool: request.ipPool,
-        });
+        const generated = kylin
+          ? await generateVmwareKylinKickstartIso({
+              bootFiles: kylinBootFiles!,
+              vm: item,
+              ipPool: request.ipPool,
+              bastionAllowFrom: request.bastionAccessEnabled ? request.bastionAllowFrom : undefined,
+              extraRpmDir: resolveKylinVmToolsRpmDir(),
+            })
+          : await generateVmwareCentosKickstartIso({
+              bootFiles: centosBootFiles!,
+              vm: item,
+              ipPool: request.ipPool,
+            });
         const remotePath = `ISOs/${generated.isoName}`;
         const registry = registerGeneratedIso({
           taskId: request.taskId || `vmware-${Date.now().toString(36)}`,
@@ -618,7 +632,8 @@ export class VmwareProvider implements VirtualizationProvider<XenConnectionInput
           await session.deleteDatastoreFile(placement.datacenterName, placement.datastoreName, remotePath).catch(() => undefined);
           throw error;
         } finally {
-          removeLocalVmwareKickstartIso(generated.localPath);
+          if (kylin) removeLocalVmwareKylinKickstartIso(generated.localPath);
+          else removeLocalVmwareKickstartIso(generated.localPath);
         }
       }
       return {
@@ -1535,6 +1550,9 @@ export class VmwareSoapSession {
   ): Promise<ManagedRef> {
     const diskKb = Math.max(Math.floor(item.diskGiB), 1) * 1024 * 1024;
     const isoFileName = vmwareIsoFileName(iso);
+    // 记录源安装 ISO 名到 annotation：ESXi 不认识麒麟内核，guestFullName 只会报 "Other"，
+    // 无法据此识别系统类型；用 annotation 保存源镜像名，listVms 时回读再归一成 Kylin 等标签。
+    const sourceIsoAnnotation = escapeXml(sourceIso?.name || iso.name || "");
     const networkDevice = placement.network
       ? `
           <deviceChange>
@@ -1564,6 +1582,7 @@ export class VmwareSoapSession {
         <config>
           <name>${escapeXml(item.name)}</name>
           <guestId>${escapeXml(vmwareGuestIdForProvision(request))}</guestId>
+          <annotation>${sourceIsoAnnotation}</annotation>
           <files>
             <vmPathName>[${escapeXml(placement.datastoreName)}]</vmPathName>
           </files>
@@ -2250,12 +2269,7 @@ function toVmNode(item: PropertyObject, connectionId: string): VmNode {
       (diskVirtualBytes > 0 ? `${bytesToGib(diskVirtualBytes).toFixed(1)} GiB` : undefined),
     hostId: host?.value,
     ipAddresses: collectGuestIps(item.props.get("guest.ipAddress"), item.props.get("guest.net"), name),
-    guestOs: normalizeGuestOsLabel(
-      textOf(item.props.get("guest.guestFullName")) ||
-        textOf(item.props.get("config.guestFullName")) ||
-        textOf(item.props.get("guest.guestId")) ||
-        textOf(item.props.get("config.guestId")),
-    ),
+    guestOs: resolveVmwareGuestOsLabel(item),
     toolsStatus: normalizeToolsStatus(textOf(item.props.get("guest.toolsStatus"))),
     reclaimLevel: "P3",
     reclaimReason: "",
@@ -2848,11 +2862,33 @@ function datastoreHttpPath(datacenterName: string, datastoreName: string, datast
 }
 
 function vmwareGuestIdForProvision(request: VmProvisionRequest): string {
-  const text = `${request.isoId ?? ""} ${request.templateName ?? ""}`.toLowerCase();
+  const text = `${request.isoId ?? ""} ${request.isoName ?? ""} ${request.templateName ?? ""}`.toLowerCase();
   if (text.includes("windows") || text.includes("win")) return "windows9_64Guest";
   if (text.includes("ubuntu")) return "ubuntu64Guest";
   if (text.includes("centos")) return "centos7_64Guest";
+  // 麒麟 V10 基于 RHEL 7 内核（4.19.90-*.ky10 / 3.10），ESXi 不接受 other*Linux64Guest，
+  // 实机验证须用 centos7_64Guest 才能正常建 VM 并引导。
+  if (isKylinImage(text)) return "centos7_64Guest";
   return "other3xLinux64Guest";
+}
+
+/**
+ * 解析 VMware VM 的系统标签。
+ * annotation 保存了创建时的源安装 ISO 名——这是最权威的系统来源证据：
+ * ESXi 内置 guest OS 数据库不认识麒麟，即使装了 open-vm-tools 也只会按 guestId 上报
+ * "CentOS 7 (64-bit)"（因为麒麟复用了 centos7_64Guest 才能引导），因此 annotation 必须优先。
+ * 仅当 annotation 缺失或无法识别时，才回退到 ESXi 上报值。
+ */
+function resolveVmwareGuestOsLabel(item: PropertyObject): string | undefined {
+  const annotation = textOf(item.props.get("config.annotation"));
+  const fromIso = annotation ? normalizeGuestOsLabelFromIsoName(annotation) : undefined;
+  if (fromIso) return fromIso;
+  return normalizeGuestOsLabel(
+    textOf(item.props.get("guest.guestFullName")) ||
+      textOf(item.props.get("config.guestFullName")) ||
+      textOf(item.props.get("guest.guestId")) ||
+      textOf(item.props.get("config.guestId")),
+  );
 }
 
 function safeVmwareHostName(name: string): string {

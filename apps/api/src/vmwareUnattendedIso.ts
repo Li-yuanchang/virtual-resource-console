@@ -5,7 +5,7 @@ import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { getVrcDataDir } from "./appPaths.js";
 import type { IpPoolConfig, VmProvisionPlanItem } from "./types.js";
-import { buildOfflineCentosKickstart } from "./xenserverUnattendedIso.js";
+import { buildOfflineCentosKickstart, resolveXorrisoPath } from "./xenserverUnattendedIso.js";
 
 const execFileAsync = promisify(execFile);
 const storeDir = getVrcDataDir();
@@ -141,13 +141,6 @@ function findDirectoryEntry(buffer: Buffer, expectedName: string): { extent: num
     offset += length;
   }
   return undefined;
-}
-
-function resolveXorrisoPath(): string {
-  for (const candidate of [process.env.VRC_XORRISO_PATH, "/opt/homebrew/bin/xorriso", "/usr/local/bin/xorriso", "/usr/bin/xorriso"] ) {
-    if (candidate && existsSync(candidate)) return candidate;
-  }
-  throw new Error("未找到 xorriso，无法生成 VMware 无人值守启动 ISO。");
 }
 
 function cidrToNetmask(cidr: string): string {

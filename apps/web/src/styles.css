@@ -4186,10 +4186,12 @@ textarea,
 
 /* 弹层比触发器更宽：ISO 文件名普遍超过输入框宽度，跟随触发器宽度会把名字截断。
    固定 440px（窄窗口按视口收缩），保证文件名一行可读、徽标与对勾不被挤压。 */
+/* ISO 文件名普遍在 40~95 字符，440px 太窄会大面积省略，放宽到 620px；
+   窄窗口仍按视口收缩，绝不溢出屏幕。 */
 .el-select__popper.el-popper.vrc-provision-select-dropdown.vrc-provision-iso-dropdown {
-  width: min(440px, calc(100vw - 32px)) !important;
+  width: min(620px, calc(100vw - 32px)) !important;
   min-width: 0 !important;
-  max-width: min(440px, calc(100vw - 32px));
+  max-width: min(620px, calc(100vw - 32px));
 }
 
 /* Element Plus 会按选项内容给内层 dropdown 写入内联 min-width（实测 554px），
@@ -4505,9 +4507,18 @@ textarea,
   gap: 1px;
 }
 
+/* 外层是 VrcOverflowTooltip 渲染的具名容器，只负责占位与裁剪。 */
 .vrc-provision-iso-dropdown .iso-option-title {
   display: block;
   min-width: 0;
+  overflow: hidden;
+}
+
+/* 真正承载省略号的一行文本，尺寸测量也落在它身上。 */
+.vrc-provision-iso-dropdown .iso-option-title-text {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   font-size: 12px;
   line-height: 16px;
@@ -4515,7 +4526,7 @@ textarea,
   text-overflow: ellipsis;
 }
 
-.vrc-provision-iso-dropdown .el-select-dropdown__item.is-selected .iso-option-title {
+.vrc-provision-iso-dropdown .el-select-dropdown__item.is-selected .iso-option-title-text {
   color: var(--vrc-accent);
   font-weight: var(--vrc-font-weight-heading);
 }

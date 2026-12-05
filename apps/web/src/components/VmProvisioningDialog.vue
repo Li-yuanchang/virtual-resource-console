@@ -105,7 +105,7 @@ const SUPPORTED_WINDOWS_ISO_PATTERN = /windows_server_2008_r2|windows_server_201
 //   - Server（*-live-server-*.iso）：subiquity TUI 安装器（虚拟机环境更稳定，推荐）
 // 两者都用 cloud-init autoinstall，共用同一套 CIDATA 双光驱方案。
 const SUPPORTED_UBUNTU_AUTOINSTALL_ISO_PATTERN = /ubuntu[^/]*[-_.\s](desktop|live-server|server)/i;
-const SUPPORTED_REDHAT_LINUX_ISO_PATTERN = /rocky|centos|rhel|red hat|redhat|alma|oracle/i;
+const SUPPORTED_REDHAT_LINUX_ISO_PATTERN = /rocky|centos|rhel|red hat|redhat|alma|oracle|kylin|麒麟/i;
 
 function defaultRuntimePolicy(): RuntimePolicy {
   return {
@@ -1807,13 +1807,16 @@ type ProvisioningSourceType = "iso" | "template";
                   <el-option v-for="image in group.options" :key="image.id" :label="image.name" :value="image.id">
                     <span class="iso-option-badge" :data-family="isoBadgeOf(image).family">{{ isoBadgeOf(image).text }}</span>
                     <span class="iso-option-body">
-                      <span class="iso-option-title">
-                        <template v-for="(segment, index) in isoHighlightSegments(image.name)" :key="index">
-                          <mark v-if="segment.matched" class="iso-option-mark">{{ segment.text }}</mark>
-                          <template v-else>{{ segment.text }}</template>
-                        </template>
-                      </span>
-                      <small class="iso-option-sub">
+                      <!-- 文件名普遍超出弹层宽度，单行省略 + 悬浮显示完整名称，避免"看不全也查不到"。 -->
+                      <VrcOverflowTooltip :content="image.name" placement="bottom" class="iso-option-title">
+                        <span class="iso-option-title-text" data-overflow-target>
+                          <template v-for="(segment, index) in isoHighlightSegments(image.name)" :key="index">
+                            <mark v-if="segment.matched" class="iso-option-mark">{{ segment.text }}</mark>
+                            <template v-else>{{ segment.text }}</template>
+                          </template>
+                        </span>
+                      </VrcOverflowTooltip>
+                      <small class="iso-option-sub" :title="`${isoOptionSourceText(image)} · ${formatBytes(image.sizeBytes ?? 0)}`">
                         <i class="iso-option-dot" :class="isoSourceDotClass(image)"></i>
                         {{ isoOptionSourceText(image) }} · {{ formatBytes(image.sizeBytes ?? 0) }}
                       </small>
