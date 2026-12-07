@@ -141,6 +141,12 @@ const CONSOLE_PROVISION_BLANK_RECONNECT_MAX_DELAY_MS = 30000;
 const CONSOLE_PROVISION_STALE_SAMPLE_INTERVAL_MS = 5000;
 const CONSOLE_PROVISION_STALE_RECONNECT_DELAY_MS = 30000;
 const CONSOLE_PROVISION_STALE_RECONNECT_MAX_DELAY_MS = 120000;
+// 帧缓冲尺寸监听：noVNC 1.7 在远端分辨率变化（如 guest 重启）时不派发 resize 事件，
+// 只能主动轮询 _fbWidth/_fbHeight，检测到变化后重算视口，避免画面缩放错位/左右撕裂。
+const CONSOLE_FRAMEBUFFER_WATCH_INTERVAL_MS = 600;
+// guest 重启（安装后装监控工具、切换安装阶段等）后，短时间内高频重算视口以跨过分辨率抖动期。
+const CONSOLE_VIEWPORT_SETTLE_DURATION_MS = 6000;
+const CONSOLE_VIEWPORT_SETTLE_INTERVAL_MS = 180;
 const CONSOLE_PROVISION_FRAME_SAMPLE_WIDTH = 32;
 const CONSOLE_PROVISION_FRAME_SAMPLE_HEIGHT = 24;
 const CONSOLE_MODIFIER_RELEASE_DELAY_MS = 12;
@@ -224,6 +230,10 @@ let consoleBlankReconnectTimer: number | null = null;
 let consoleStaleWatchTimer: number | null = null;
 let consoleStageReconnectTimer: number | null = null;
 let consoleCanvasObserver: MutationObserver | null = null;
+let consoleFramebufferWatchTimer: number | null = null;
+let consoleFramebufferLastSize = "";
+let consoleViewportSettleTimer: number | null = null;
+let consoleViewportSettleUntil = 0;
 let consoleReconnectAttempt = 0;
 let consoleBlankReconnectAttempt = 0;
 let consoleStaleReconnectAttempt = 0;
@@ -666,6 +676,8 @@ watch(
     if (step === "wait-network" || step === "guest-tools") {
       consoleFrameReady.value = false;
       statusText.value = step === "guest-tools" ? "Guest 重启，正在刷新控制台" : "系统重启，正在刷新控制台";
+      // guest 重启前后帧缓冲分辨率会变化，进入视口安定期，避免画面按旧尺寸缩放错位
+      startConsoleViewportSettle();
       consoleStageReconnectTimer = window.setTimeout(() => {
         consoleStageReconnectTimer = null;
         if (!effectiveVisible.value || !props.target || isProvisionTaskTerminal.value) return;
@@ -701,6 +713,7 @@ watch(
     clearConsoleStageReconnectTimer();
     consoleFrameReady.value = false;
     statusText.value = "任务结束，正在获取最终控制台画面";
+    startConsoleViewportSettle();
     consoleStageReconnectTimer = window.setTimeout(() => {
       consoleStageReconnectTimer = null;
       if (!effectiveVisible.value || !props.target) return;
@@ -731,6 +744,8 @@ onBeforeUnmount(() => {
   clearConsoleFrameWatchTimer();
   clearConsoleStageReconnectTimer();
   stopConsoleCanvasProbe();
+  stopConsoleViewportSettle();
+  stopConsoleFramebufferWatch();
   stopProvisionPreviewSampler();
 });
 
@@ -861,6 +876,8 @@ async function connectConsole() {
     startProvisionBlankConsoleWatch();
     startProvisionStaleConsoleWatch();
     refreshNoVncViewport();
+    startConsoleFramebufferWatch();
+    startConsoleViewportSettle();
   });
   rfb.addEventListener("disconnect", (event) => {
     if (rfb !== connectingRfb) return;
@@ -940,6 +957,8 @@ function disconnectConsole(options: { preserveProvisionStaleWatchState?: boolean
   clearConsoleStageReconnectTimer();
   clearProvisionBlankConsoleWatch();
   stopProvisionStaleConsoleWatch({ reset: !options.preserveProvisionStaleWatchState });
+  stopConsoleViewportSettle();
+  stopConsoleFramebufferWatch();
   clearNativePasteFallbackTimer();
   activeNativePasteRequestId = 0;
   cancelConsolePaste("", { clearNotice: true });
@@ -2179,6 +2198,68 @@ function mapStretchedConsoleCoordinate(
     return fallback(position);
   }
   return clamp(Math.floor((position / renderedSize) * framebufferSize), 0, Math.max(0, framebufferSize - 1));
+}
+
+/**
+ * 启动视口安定期：guest 重启/安装阶段切换后分辨率会在短时间内反复变化，
+ * 此区间内高频重算 noVNC 视口，避免缩放按旧帧缓冲计算导致画面缩小或左右错位。
+ * 超过安定期后自动停止，避免长期占用。
+ */
+function startConsoleViewportSettle(durationMs = CONSOLE_VIEWPORT_SETTLE_DURATION_MS) {
+  consoleViewportSettleUntil = Date.now() + durationMs;
+  if (consoleViewportSettleTimer != null) return;
+  const tick = () => {
+    consoleViewportSettleTimer = null;
+    if (!effectiveVisible.value || !connected.value || !rfb) return;
+    if (Date.now() >= consoleViewportSettleUntil) return;
+    refreshNoVncViewport({ focus: false });
+    syncConsoleAspectRatio();
+    consoleViewportSettleTimer = window.setTimeout(tick, CONSOLE_VIEWPORT_SETTLE_INTERVAL_MS);
+  };
+  consoleViewportSettleTimer = window.setTimeout(tick, CONSOLE_VIEWPORT_SETTLE_INTERVAL_MS);
+}
+
+function stopConsoleViewportSettle() {
+  if (consoleViewportSettleTimer != null) {
+    window.clearTimeout(consoleViewportSettleTimer);
+    consoleViewportSettleTimer = null;
+  }
+  consoleViewportSettleUntil = 0;
+}
+
+/**
+ * 帧缓冲尺寸监听：noVNC 1.7 在远端分辨率变化时不派发事件，
+ * 这里轮询 _fbWidth/_fbHeight，一旦检测到变化就重算视口并同步宽高比。
+ */
+function startConsoleFramebufferWatch() {
+  stopConsoleFramebufferWatch();
+  consoleFramebufferLastSize = "";
+  const tick = () => {
+    consoleFramebufferWatchTimer = null;
+    if (!effectiveVisible.value || !connected.value || !rfb) {
+      stopConsoleFramebufferWatch();
+      return;
+    }
+    const size = getRemoteFramebufferSize();
+    if (size) {
+      const key = `${size.width}x${size.height}`;
+      if (key !== consoleFramebufferLastSize) {
+        consoleFramebufferLastSize = key;
+        refreshNoVncViewport({ focus: false });
+        syncConsoleAspectRatio();
+      }
+    }
+    consoleFramebufferWatchTimer = window.setTimeout(tick, CONSOLE_FRAMEBUFFER_WATCH_INTERVAL_MS);
+  };
+  consoleFramebufferWatchTimer = window.setTimeout(tick, CONSOLE_FRAMEBUFFER_WATCH_INTERVAL_MS);
+}
+
+function stopConsoleFramebufferWatch() {
+  if (consoleFramebufferWatchTimer != null) {
+    window.clearTimeout(consoleFramebufferWatchTimer);
+    consoleFramebufferWatchTimer = null;
+  }
+  consoleFramebufferLastSize = "";
 }
 
 function refreshNoVncViewport(options: { focus?: boolean } = {}) {
